@@ -1,0 +1,2 @@
+tmux git ssh nvim vim vscode xcode docker kubectl zsh bash fish rust cargo python pytest swift node npm pnpm redis postgres sqlite nginx terraform neovim claude codex deepseek chatgpt gemini aider copilot kitty ghostty iterm iterm2 wezterm alacritty terminal
+bsgs gpu cpu cuda rtx

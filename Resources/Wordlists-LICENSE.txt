@@ -1,0 +1,9 @@
+en.txt and ru.txt are adapted from FrequencyWords by Hermit Dave,
+based on OpenSubtitles 2018, distributed under CC BY-SA 4.0.
+https://github.com/hermitdave/FrequencyWords/tree/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018
+https://opus.nlpl.eu/OpenSubtitles2018.php
+https://creativecommons.org/licenses/by-sa/4.0/
+
+Changes: retained the first 30,000 alphabetic English entries and all alphabetic Russian entries from the 50k list,
+in frequency order, without counts. These two lists are distributed
+under the same Creative Commons Attribution-ShareAlike 4.0 license.

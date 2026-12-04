@@ -1,0 +1,822 @@
+//! Accessibility access to the focused element: text around the caret,
+//! selected phrases, the paste menu item and in-place replacement.
+
+use crate::app::platform::*;
+use objc2::rc::Retained;
+use objc2_foundation::NSString;
+
+const TERMINALS: &[&str] = &[
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "com.mitchellh.ghostty",
+    "net.kovidgoyal.kitty",
+    "org.alacritty",
+    "org.alacritty.alacritty",
+    "com.github.wez.wezterm",
+    "dev.warp.warp-stable",
+    "dev.warp.warp",
+    "co.zeit.hyper",
+    "org.tabby",
+    "com.termius-dmg.mac",
+];
+
+const MANUAL_PREFIXES: &[&str] = &[
+    "com.jetbrains.",
+    "com.microsoft.vscode",
+    "com.vscodium.",
+    "com.apple.dt.xcode",
+    "com.todesktop.230313mzl4w4u92",
+    "com.exafunction.windsurf",
+    "com.sublimetext.",
+    "dev.zed.",
+    "org.gnu.emacs",
+    "org.vim.",
+    "com.qvacua.vimr",
+    "com.google.android.studio",
+    "com.visualstudio.code",
+    "com.google.antigravity",
+];
+
+pub fn is_terminal(bundle: Option<&str>) -> bool {
+    let Some(bundle) = bundle else {
+        return false;
+    };
+    let name = bundle.to_lowercase();
+    TERMINALS.contains(&name.as_str())
+}
+
+pub fn manual_by_default(bundle: Option<&str>) -> bool {
+    let Some(bundle) = bundle else {
+        return true;
+    };
+    if is_terminal(Some(bundle)) {
+        return true;
+    }
+    let name = bundle.to_lowercase();
+    MANUAL_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuffixEdit {
+    Unchanged,
+    Written,
+    InputPosted,
+    Unconfirmed,
+}
+
+pub struct Focus {
+    pid: i32,
+    element: AXUIElementRef,
+    window_only: bool,
+    text_role: bool,
+    terminal_area: Option<AXUIElementRef>,
+}
+
+impl Drop for Focus {
+    fn drop(&mut self) {
+        cf_release(self.element);
+        if let Some(area) = self.terminal_area {
+            cf_release(area);
+        }
+    }
+}
+
+fn attr_value(element: AXUIElementRef, attribute: CFStringRef) -> Option<CFTypeRef> {
+    ax_attribute(element, attribute)
+}
+
+fn attr_string(element: AXUIElementRef, attribute: CFStringRef) -> Option<Retained<NSString>> {
+    let value = attr_value(element, attribute)?;
+    // SAFETY: ownership transferred from the copy call; release on drop.
+    let object = unsafe { Retained::from_raw(value as *mut objc2::runtime::AnyObject) }?;
+    object.downcast::<NSString>().ok()
+}
+
+fn attr_bool(element: AXUIElementRef, attribute: CFStringRef) -> bool {
+    let Some(value) = attr_value(element, attribute) else {
+        return false;
+    };
+    let result = unsafe {
+        let number = &*(value as *const objc2::runtime::AnyObject);
+        objc2::msg_send![number, boolValue]
+    };
+    cf_release(value);
+    result
+}
+
+fn attr_range(element: AXUIElementRef, attribute: CFStringRef) -> Option<CFRange> {
+    let value = attr_value(element, attribute)?;
+    let range = ax_range(value);
+    cf_release(value);
+    range
+}
+
+/// Owned copy of a CF value taken out of a CFArray.
+fn retained(value: CFTypeRef) -> CFTypeRef {
+    cf_retain(value)
+}
+
+fn children(element: AXUIElementRef, attribute: CFStringRef) -> Vec<CFTypeRef> {
+    let Some(value) = attr_value(element, attribute) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    // SAFETY: the attribute is a CFArray of AX elements for the menu queries.
+    unsafe {
+        if CFGetTypeID(value) != CFArrayGetTypeID() {
+            cf_release(value);
+            return result;
+        }
+        let count = CFArrayGetCount(value);
+        for index in 0..count {
+            result.push(retained(CFArrayGetValueAtIndex(value, index)));
+        }
+    }
+    cf_release(value);
+    result
+}
+
+impl Focus {
+    pub fn capture(pid: i32, bundle: Option<&str>, own_pid: i32) -> Option<Focus> {
+        // SAFETY: secure input state is a Carbon query.
+        if pid == own_pid || unsafe { IsSecureEventInputEnabled() } {
+            return None;
+        }
+        // SAFETY: creating an accessibility object for a running process.
+        let application = unsafe { AXUIElementCreateApplication(pid) };
+        if application.is_null() {
+            crate::app::state::log("capture: AXUIElementCreateApplication returned null");
+            return None;
+        }
+        unsafe { AXUIElementSetMessagingTimeout(application, 0.035) };
+        let error;
+        let mut element = {
+            let mut value: CFTypeRef = std::ptr::null();
+            // SAFETY: valid application element and out pointer.
+            error = unsafe {
+                AXUIElementCopyAttributeValue(application, consts().focus_ui, &mut value)
+            };
+            if error == K_AX_ERROR_SUCCESS && !value.is_null() {
+                Some(value)
+            } else {
+                None
+            }
+        };
+        let window_only = element.is_none();
+        if window_only {
+            crate::app::state::log(&format!(
+                "capture: no focused element error={error} bundle={bundle:?}"
+            ));
+        }
+        if window_only && is_terminal(bundle) {
+            element = attr_value(application, consts().focus_window);
+        }
+        cf_release(application);
+        let element = element?;
+
+        unsafe { AXUIElementSetMessagingTimeout(element, 0.035) };
+        let role = attr_string(element, consts().role);
+        let secure = attr_string(element, consts().subrole)
+            .is_some_and(|subrole| unsafe { CFEqual(&*subrole as *const NSString as CFTypeRef, consts().secure_field) });
+        if role.is_none() || secure {
+            cf_release(element);
+            return None;
+        }
+        let role = role.unwrap().to_string();
+        let text_role = matches!(
+            role.as_str(),
+            "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+        );
+        Some(Focus {
+            pid,
+            element,
+            window_only,
+            text_role,
+            terminal_area: None,
+        })
+    }
+
+    pub fn debug_dump(&self) -> String {
+        let role = attr_string(self.element, consts().role)
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        let subrole = attr_string(self.element, consts().subrole)
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        let range = attr_range(self.element, consts().selected_range)
+            .map(|range| format!("{}..{}", range.location, range.location + range.length))
+            .unwrap_or_else(|| "none".into());
+        let visible = attr_range(self.element, consts().visible_range)
+            .map(|range| format!("{}..{}", range.location, range.location + range.length))
+            .unwrap_or_else(|| "none".into());
+        let value = attr_string(self.element, consts().value)
+            .map(|value| value.length())
+            .unwrap_or(0);
+        let before = self.text_before_caret().unwrap_or_else(|| "<none>".into());
+        format!(
+            "role={role} subrole={subrole} window_only={} text_role={} selected={range} visible={visible} value_len={value} before_caret={before:?}",
+            self.window_only, self.text_role
+        )
+    }
+
+    /// Whether the focused element is a real text control. Containers (Qt
+    /// split groups, Electron wrappers) cannot verify text, so the caller may
+    /// fall back to simulating keys.
+    pub fn exposes_text(&self) -> bool {
+        self.text_role && std::env::var_os("MACSWITCHER_FORCE_BLIND").is_none()
+    }
+
+    pub fn element_ptr(&self) -> usize {
+        self.element as usize
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    pub fn has_caret(&self) -> bool {
+        !self.window_only
+            && attr_range(self.element, consts().selected_range)
+                .is_some_and(|range| range.location >= 0 && range.length == 0)
+    }
+
+    pub fn matches(&self, other: &Focus) -> bool {
+        self.pid == other.pid
+            && self.window_only == other.window_only
+            && unsafe { CFEqual(self.element, other.element) }
+    }
+
+    fn area(&mut self) -> Option<AXUIElementRef> {
+        if !self.text_role && self.terminal_area.is_none() {
+            let mut found = Vec::new();
+            let mut remaining = 48usize;
+            find_terminal_areas(self.element, &mut found, &mut remaining, 2);
+            if found.len() != 1 || remaining == 0 {
+                for area in found {
+                    cf_release(area);
+                }
+                return None;
+            }
+            self.terminal_area = Some(found[0]);
+        }
+        Some(self.terminal_area.unwrap_or(self.element))
+    }
+
+    pub fn terminal_screen_with_caret(&mut self) -> Option<(Retained<NSString>, usize)> {
+        let reference = self.area()?;
+        let mut caret = usize::MAX;
+        if let Some(selection) = attr_range(reference, consts().selected_range) {
+            if selection.length != 0 {
+                return None;
+            }
+            caret = selection.location as usize;
+        }
+        if let Some(range) = attr_range(reference, consts().visible_range)
+            && range.length > 0 && range.length <= 32768
+                && let Some(screen) = ax_characters(reference, range)
+                    && screen.length() > 0 {
+                        let location = range.location as usize;
+                        caret = if caret >= location && caret - location <= screen.length() {
+                            caret - location
+                        } else {
+                            usize::MAX
+                        };
+                        return Some((screen, caret));
+                    }
+        terminal_value(reference, caret)
+    }
+
+    pub fn terminal_value_with_caret(&mut self) -> Option<(Retained<NSString>, usize)> {
+        let reference = self.area()?;
+        let caret = match attr_range(reference, consts().selected_range) {
+            Some(selection) if selection.length != 0 => return None,
+            Some(selection) => selection.location as usize,
+            None => usize::MAX,
+        };
+        terminal_value(reference, caret)
+    }
+
+    pub fn terminal_window_value(
+        &mut self,
+        mut accepts: impl FnMut(&[u16], usize) -> bool,
+    ) -> Option<(Vec<u16>, usize)> {
+        let application = unsafe { AXUIElementCreateApplication(self.pid) };
+        if application.is_null() {
+            return None;
+        }
+        unsafe { AXUIElementSetMessagingTimeout(application, 0.035) };
+        let window = attr_value(application, consts().focus_window);
+        cf_release(application);
+        let window = window?;
+        let mut areas = Vec::new();
+        let mut remaining = 48;
+        find_terminal_areas(window, &mut areas, &mut remaining, 8);
+        cf_release(window);
+
+        let mut candidate = None;
+        let mut ambiguous = remaining == 0 || areas.len() == 8;
+        for area in areas {
+            if !ambiguous && !unsafe { CFEqual(area, self.element) } {
+                let snapshot = attr_range(area, consts().selected_range)
+                    .filter(|range| range.length == 0 && range.location >= 0)
+                    .and_then(|range| terminal_value(area, range.location as usize))
+                    .map(|(value, caret)| (crate::app::platform::text(&value), caret));
+                if let Some((value, caret)) = snapshot
+                    && accepts(&value, caret) {
+                        if candidate.is_none() {
+                            candidate = Some((area, value, caret));
+                            continue;
+                        }
+                        ambiguous = true;
+                    }
+            }
+            cf_release(area);
+        }
+        let (area, value, caret) = candidate?;
+        if ambiguous {
+            cf_release(area);
+            return None;
+        }
+        if let Some(old) = self.terminal_area.replace(area) {
+            cf_release(old);
+        }
+        Some((value, caret))
+    }
+
+    pub fn paste_menu_item(&self) -> Option<CFTypeRef> {
+        // SAFETY: creating an accessibility object for a running process.
+        let application = unsafe { AXUIElementCreateApplication(self.pid) };
+        if application.is_null() {
+            return None;
+        }
+        unsafe { AXUIElementSetMessagingTimeout(application, 0.05) };
+        let bar = attr_value(application, consts().menu_bar);
+        cf_release(application);
+        let bar = bar?;
+        let mut result = None;
+        'outer: for top in children(bar, consts().children) {
+            let title = attr_string(top, consts().title);
+            let identifier = attr_string(top, consts().identifier);
+            let named = title
+                .as_ref()
+                .is_some_and(|title| matches!(title.to_string().as_str(), "Edit" | "Правка" | "Редактирование"))
+                || identifier.as_ref().is_some_and(|value| value.to_string() == "editMenu");
+            if !named {
+                cf_release(top);
+                continue;
+            }
+            for menu in children(top, consts().children) {
+                for entry in children(menu, consts().children) {
+                    let name = attr_string(entry, consts().title);
+                    let identifier = attr_string(entry, consts().identifier);
+                    let paste = name
+                        .as_ref()
+                        .is_some_and(|name| matches!(name.to_string().as_str(), "Paste" | "Вставить"))
+                        || identifier.as_ref().is_some_and(|value| value.to_string() == "paste:");
+                    if paste && attr_bool(entry, consts().enabled) {
+                        result = Some(entry);
+                        cf_release(menu);
+                        cf_release(top);
+                        break 'outer;
+                    }
+                    cf_release(entry);
+                }
+                cf_release(menu);
+            }
+            cf_release(top);
+        }
+        cf_release(bar);
+        result
+    }
+
+    pub fn selected_phrase(&self) -> Option<String> {
+        let range = attr_range(self.element, consts().selected_range)?;
+        if !(1..=512).contains(&range.length) {
+            return None;
+        }
+        let value = attr_string(self.element, consts().selected_text)?;
+        (value.length() as isize == range.length).then(|| value.to_string())
+    }
+
+    pub fn text_before_caret(&self) -> Option<String> {
+        let range = attr_range(self.element, consts().selected_range)?;
+        if range.length != 0 || range.location <= 0 {
+            return None;
+        }
+        let count = range.location.min(256);
+        let part = CFRange::make(range.location - count, count);
+        let raw = ax_characters(self.element, part)?;
+        let raw_string = raw.to_string();
+        let line = raw_string
+            .rsplit(['\n', '\r'])
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if count < range.location && line.len() == raw_string.len() {
+            return line.find(' ').map(|at| line[at + 1..].to_string());
+        }
+        Some(line)
+    }
+
+    pub fn replace_suffix(
+        &self,
+        suffix: &str,
+        replacement: &str,
+        post_input: Option<&mut dyn FnMut(CFRange) -> bool>,
+    ) -> SuffixEdit {
+        if unsafe { IsSecureEventInputEnabled() } {
+            return SuffixEdit::Unchanged;
+        }
+        replace_field_suffix(self, suffix, replacement, post_input)
+    }
+
+    pub fn selection_matches(&self, source: CFRange, text: &str) -> bool {
+        self.selection() == Some(source) && self.selected_matches(source, text)
+    }
+
+    pub fn can_replace(&self, suffix: &str, automatic: bool, terminal: bool) -> bool {
+        if terminal {
+            return true;
+        }
+        if std::env::var_os("MACSWITCHER_FORCE_BLIND").is_some() {
+            return false;
+        }
+        let Some(range) = attr_range(self.element, consts().selected_range) else {
+            crate::app::state::log(&format!(
+                "can_replace: no selected range text_role={} automatic={automatic}",
+                self.text_role
+            ));
+            return !automatic && self.text_role;
+        };
+        let suffix_length = suffix.encode_utf16().count() as isize;
+        if range.length != 0 || range.location < suffix_length {
+            crate::app::state::log("can_replace: selection or caret too close to start");
+            return false;
+        }
+        let mut start = range.location - suffix_length;
+        // Inspect at most the typed word, its space and one preceding character.
+        let check_boundary = automatic && start > 0;
+        if check_boundary {
+            start -= 1;
+        }
+        let requested = CFRange::make(start, range.location - start);
+        let Some(text) = ax_characters(self.element, requested) else {
+            crate::app::state::log("can_replace: no text value");
+            return !automatic && self.text_role;
+        };
+        let mut actual = text.to_string();
+        if check_boundary {
+            if actual.chars().count() != suffix.chars().count() + 1
+                || !actual.chars().next().is_some_and(char::is_whitespace)
+            {
+                return false;
+            }
+            actual = actual.chars().skip(1).collect();
+        }
+        actual == suffix
+    }
+}
+
+// Keep AX reads, selection changes and text submission distinct. A submitted
+// key event is ordered with physical input, but its AX snapshot can still be stale.
+trait TextField {
+    fn selection(&self) -> Option<CFRange>;
+    fn select(&self, range: CFRange) -> bool;
+    fn matches_text(&self, range: CFRange, expected: &str) -> bool;
+    fn selected_matches(&self, range: CFRange, expected: &str) -> bool;
+    fn writable(&self) -> bool;
+    fn write_selection(&self, text: &str) -> bool;
+}
+
+impl TextField for Focus {
+    fn selection(&self) -> Option<CFRange> {
+        attr_range(self.element, consts().selected_range)
+    }
+
+    fn select(&self, range: CFRange) -> bool {
+        select_range(self.element, range)
+    }
+
+    fn matches_text(&self, range: CFRange, expected: &str) -> bool {
+        ax_characters(self.element, range).is_some_and(|text| text.to_string() == expected)
+    }
+
+    fn selected_matches(&self, range: CFRange, expected: &str) -> bool {
+        attr_string(self.element, consts().selected_text).map_or_else(
+            || self.matches_text(range, expected),
+            |text| text.to_string() == expected,
+        )
+    }
+
+    fn writable(&self) -> bool {
+        let mut writable = 0u8;
+        unsafe {
+            AXUIElementIsAttributeSettable(self.element, consts().selected_text, &mut writable)
+        };
+        writable != 0
+    }
+
+    fn write_selection(&self, text: &str) -> bool {
+        let value = ns_str(text);
+        // A timeout may mean the host has already accepted the write.
+        let error = unsafe {
+            AXUIElementSetAttributeValue(
+                self.element,
+                consts().selected_text,
+                Retained::as_ptr(&value).cast(),
+            )
+        };
+        error == K_AX_ERROR_SUCCESS || error == K_AX_ERROR_CANNOT_COMPLETE
+    }
+}
+
+fn replace_field_suffix(
+    field: &impl TextField,
+    suffix: &str,
+    replacement: &str,
+    post_input: Option<&mut dyn FnMut(CFRange) -> bool>,
+) -> SuffixEdit {
+    let Some(old) = field.selection() else {
+        return SuffixEdit::Unchanged;
+    };
+    let writable = field.writable();
+    if suffix.is_empty() || replacement.is_empty() || (!writable && post_input.is_none()) {
+        return SuffixEdit::Unchanged;
+    }
+    let length = suffix.encode_utf16().count() as isize;
+    let source = if old.length == 0 {
+        if old.location < length {
+            return SuffixEdit::Unchanged;
+        }
+        CFRange::make(old.location - length, length)
+    } else {
+        old
+    };
+    // Undo our selection only before submitting an edit, while we still own it.
+    let restore = || match field.selection() {
+        Some(current) if current == old => SuffixEdit::Unchanged,
+        Some(current) if current == source && field.select(old) => SuffixEdit::Unchanged,
+        _ => SuffixEdit::Unconfirmed,
+    };
+    if source.length != length {
+        return SuffixEdit::Unchanged;
+    }
+    if old.length == 0 {
+        if !field.matches_text(source, suffix) {
+            return SuffixEdit::Unchanged;
+        }
+        if !field.select(source) {
+            return restore();
+        }
+    }
+    if field.selection() != Some(source) || !field.selected_matches(source, suffix) {
+        return restore();
+    }
+    if !writable {
+        return if post_input.is_some_and(|post| post(source)) {
+            SuffixEdit::InputPosted
+        } else {
+            restore()
+        };
+    }
+
+    let accepted = field.write_selection(replacement);
+    let output = CFRange::make(source.location, replacement.encode_utf16().count() as isize);
+    if field.matches_text(output, replacement) {
+        let end = CFRange::make(output.location + output.length, 0);
+        return match field.selection() {
+            Some(current) if current == end => SuffixEdit::Written,
+            Some(current)
+                if (current == source
+                    || current == output
+                    || current == old
+                    || current == CFRange::make(source.location, 0))
+                    && field.select(end) =>
+            {
+                SuffixEdit::Written
+            }
+            _ => SuffixEdit::Unconfirmed,
+        };
+    }
+    if accepted {
+        SuffixEdit::Unconfirmed
+    } else {
+        restore()
+    }
+}
+
+fn terminal_value(reference: AXUIElementRef, caret: usize) -> Option<(Retained<NSString>, usize)> {
+    let value = attr_string(reference, consts().value)?;
+    let length = value.length();
+    if length <= 32768 {
+        let caret = if caret <= length { caret } else { usize::MAX };
+        return Some((value, caret));
+    }
+    let end = if caret <= length { caret.saturating_add(4096).min(length) } else { length };
+    let start = end.saturating_sub(32768);
+    let caret = if (start..=end).contains(&caret) { caret - start } else { usize::MAX };
+    let range = objc2_foundation::NSRange::new(start, end - start);
+    Some((value.substringWithRange(range), caret))
+}
+
+fn select_range(reference: AXUIElementRef, range: CFRange) -> bool {
+    // SAFETY: AXValue copies the range.
+    let value = unsafe {
+        AXValueCreate(
+            K_AX_VALUE_TYPE_CF_RANGE,
+            &range as *const CFRange as *const core::ffi::c_void,
+        )
+    };
+    if value.is_null() {
+        return false;
+    }
+    // SAFETY: the value is alive for the call.
+    let error = unsafe { AXUIElementSetAttributeValue(reference, consts().selected_range, value) };
+    cf_release(value);
+    error == K_AX_ERROR_SUCCESS
+}
+
+fn find_terminal_areas(
+    node: AXUIElementRef,
+    found: &mut Vec<AXUIElementRef>,
+    remaining: &mut usize,
+    limit: usize,
+) {
+    if node.is_null() || *remaining == 0 || found.len() >= limit {
+        return;
+    }
+    *remaining -= 1;
+    let role = attr_string(node, consts().role);
+    if role.is_some_and(|role| unsafe {
+        CFEqual(
+            &*role as *const NSString as CFTypeRef,
+            consts().text_area_role,
+        )
+    }) {
+        found.push(retained(node));
+        return;
+    }
+    let mut list = children(node, consts().visible_children);
+    if list.is_empty() {
+        list = children(node, consts().children);
+    }
+    for child in list {
+        find_terminal_areas(child, found, remaining, limit);
+        cf_release(child);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    // The editor can finish a paste before Accessibility publishes the new
+    // value/selection. AX selection writes still affect the real caret.
+    struct Editor {
+        value: RefCell<Vec<u16>>,
+        caret: Cell<CFRange>,
+        published: RefCell<Option<(Vec<u16>, CFRange)>>,
+        writable: bool,
+    }
+
+    impl Editor {
+        fn new(writable: bool) -> Self {
+            let prefix = "🙂 проверка системы на пуш";
+            Self {
+                value: RefCell::new(format!("{prefix}хвост").encode_utf16().collect()),
+                caret: Cell::new(CFRange::make(prefix.encode_utf16().count() as isize, 0)),
+                published: RefCell::new(None),
+                writable,
+            }
+        }
+
+        fn insert(&self, text: &str) {
+            let range = self.caret.get();
+            let start = range.location as usize;
+            self.value
+                .borrow_mut()
+                .splice(start..start + range.length as usize, text.encode_utf16());
+            self.caret.set(CFRange::make(
+                range.location + text.encode_utf16().count() as isize,
+                0,
+            ));
+        }
+
+        fn accept_with_stale_ax(&self, text: &str) {
+            *self.published.borrow_mut() = Some((self.value.borrow().clone(), self.caret.get()));
+            self.insert(text);
+        }
+
+        fn type_ahead(&self) {
+            self.published.borrow_mut().take();
+            for key in ["и", " ", "я"] {
+                self.insert(key);
+            }
+            assert_eq!(
+                String::from_utf16(&self.value.borrow()).unwrap(),
+                "🙂 проверка системы на push и яхвост"
+            );
+        }
+    }
+
+    impl TextField for Editor {
+        fn selection(&self) -> Option<CFRange> {
+            Some(
+                self.published
+                    .borrow()
+                    .as_ref()
+                    .map_or_else(|| self.caret.get(), |s| s.1),
+            )
+        }
+
+        fn select(&self, range: CFRange) -> bool {
+            self.caret.set(range);
+            true
+        }
+
+        fn matches_text(&self, range: CFRange, expected: &str) -> bool {
+            let snapshot = self.published.borrow();
+            let current = self.value.borrow();
+            let value = snapshot.as_ref().map_or(current.as_slice(), |s| &s.0);
+            let start = range.location as usize;
+            value
+                .get(start..start + range.length as usize)
+                .is_some_and(|s| s.iter().copied().eq(expected.encode_utf16()))
+        }
+
+        fn selected_matches(&self, range: CFRange, expected: &str) -> bool {
+            self.matches_text(range, expected)
+        }
+
+        fn writable(&self) -> bool {
+            self.writable
+        }
+
+        fn write_selection(&self, text: &str) -> bool {
+            self.accept_with_stale_ax(text);
+            true
+        }
+    }
+
+    #[test]
+    fn fast_typing_after_paste_with_stale_or_delayed_editor() {
+        for already_inserted in [false, true] {
+            let editor = Editor::new(false);
+            let result = replace_field_suffix(
+                &editor,
+                "пуш",
+                "push ",
+                Some(&mut |source| {
+                    assert_eq!(editor.caret.get(), source);
+                    if already_inserted {
+                        editor.accept_with_stale_ax("push ");
+                    }
+                    true
+                }),
+            );
+            assert_eq!(result, SuffixEdit::InputPosted);
+            if !already_inserted {
+                editor.insert("push ");
+            }
+            editor.type_ahead();
+        }
+    }
+
+    #[test]
+    fn accepted_ax_write_preserves_caret_when_readback_lags() {
+        let editor = Editor::new(true);
+        assert_eq!(
+            replace_field_suffix(&editor, "пуш", "push ", None),
+            SuffixEdit::Unconfirmed
+        );
+        editor.type_ahead();
+    }
+
+    #[test]
+    fn failed_paste_restores_only_the_selection_it_created() {
+        let editor = Editor::new(false);
+        let old = editor.caret.get();
+        let before = editor.value.borrow().clone();
+        assert_eq!(
+            replace_field_suffix(&editor, "пуш", "push ", Some(&mut |_| false)),
+            SuffixEdit::Unchanged
+        );
+        assert_eq!(editor.caret.get(), old);
+        assert_eq!(*editor.value.borrow(), before);
+
+        let moved = CFRange::make(0, 0);
+        let result = replace_field_suffix(
+            &editor,
+            "пуш",
+            "push ",
+            Some(&mut |_| {
+                editor.select(moved);
+                false
+            }),
+        );
+        assert_eq!(result, SuffixEdit::Unconfirmed);
+        assert_eq!(editor.caret.get(), moved);
+        assert_eq!(*editor.value.borrow(), before);
+    }
+}

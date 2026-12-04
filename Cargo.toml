@@ -1,0 +1,42 @@
+[package]
+name = "macswitcher"
+version = "2.0.13"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+name = "macswitcher_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "MacSwitcher"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[dependencies]
+fst = "0.4.7"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+  "NSObject", "NSString", "NSArray", "NSDictionary", "NSData", "NSValue",
+  "NSSet", "NSURL", "NSError", "NSNotification",
+  "NSDistributedNotificationCenter", "NSUserDefaults", "NSFileManager",
+  "NSProcessInfo", "NSRunLoop", "NSDate", "NSCharacterSet", "NSBundle",
+  "NSIndexSet", "NSNull", "NSAttributedString", "NSTimer", "NSRange",
+  "NSGeometry", "NSLock", "NSPathUtilities", "NSTask", "NSJSONSerialization",
+] }
+objc2-app-kit = { version = "0.3", features = [
+  "NSApplication", "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusItem",
+  "NSStatusBarButton", "NSImage", "NSPanel", "NSWindow", "NSView", "NSControl",
+  "NSButton", "NSTextField", "NSTextView", "NSScrollView", "NSTableView",
+  "NSTableColumn", "NSSearchField", "NSPopUpButton", "NSAlert",
+  "NSSpellChecker", "NSEvent", "NSFont", "NSPasteboard", "NSPasteboardItem",
+  "NSRunningApplication", "NSWorkspace", "NSResponder", "NSAccessibility",
+  "NSAccessibilityProtocols", "NSAccessibilityConstants", "NSColor",
+  "NSGraphics",
+] }
+block2 = "0.6"

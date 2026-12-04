@@ -1,0 +1,1204 @@
+//! Event-tap handling helpers: single-word and whole-line rewriting, clipboard
+//! staging and the asynchronous terminal replacement.
+
+use crate::app::focus::{Focus, SuffixEdit, is_terminal, manual_by_default};
+use crate::app::platform::*;
+use crate::app::state::{
+    App, AppliedEdit, TerminalJob, TerminalPhase, frontmost_pid, monotonic, secure_input, with_app,
+};
+use macswitcher_core::phrase::{
+    EditKind, InputStyle, NPOS, PhrasePlan, Text, apply_changes, combine_changes, inverse_changes,
+    layout_character, plan_input, spelling_suggestion,
+};
+use macswitcher_core::terminal::{TerminalEdit, can_retype_glossary_word};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::msg_send;
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString};
+use objc2_foundation::NSArray;
+
+pub const EVENT_TAG: i64 = 0x4D53_5752_5545_4E;
+pub const REPLAY_TAG: i64 = 0x4D53_5251_0000_0000;
+pub const COMMAND_FLAGS: u64 =
+    K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_ALTERNATE | K_CG_EVENT_FLAG_CONTROL;
+pub const CASE_FLAGS: u64 = K_CG_EVENT_FLAG_SHIFT | K_CG_EVENT_FLAG_ALPHA_SHIFT;
+
+pub fn add_key_pair(
+    events: &mut Vec<CGEventRef>,
+    code: u16,
+    flags: u64,
+    character: u16,
+    keyboard: u32,
+) -> bool {
+    for down in [true, false] {
+        // SAFETY: creating a synthetic keyboard event.
+        let key = unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), code, down) };
+        if key.is_null() {
+            return false;
+        }
+        unsafe {
+            CGEventSetFlags(key, flags);
+            CGEventSetIntegerValueField(key, K_CG_EVENT_SOURCE_USER_DATA, EVENT_TAG);
+            CGEventSetIntegerValueField(key, K_CG_KEYBOARD_EVENT_KEYBOARD_TYPE, keyboard as i64);
+            if character != 0 {
+                CGEventKeyboardSetUnicodeString(key, 1, &character);
+            }
+        }
+        events.push(key);
+    }
+    true
+}
+
+pub fn post_keys(keys: &[CGEventRef], pid: i32) {
+    for key in keys {
+        unsafe { CGEventPostToPid(pid, *key) };
+    }
+}
+
+// Insert the complete edit at the callback handling its delimiter. Physical
+// key events already waiting at this tap follow the synthetic events.
+fn post_from_tap(proxy: CGEventTapProxy, pid: i32, events: &[CGEventRef]) {
+    for &event in events {
+        unsafe {
+            CGEventSetIntegerValueField(event, K_CG_EVENT_TARGET_UNIX_PROCESS_ID, i64::from(pid));
+            CGEventTapPostEvent(proxy, event);
+        }
+    }
+}
+
+// A short word fits into one macOS Unicode key-down. Longer strings and
+// structured text use the app's normal paste command.
+fn short_word_events(value: &str, keyboard: u32) -> Option<Vec<CGEventRef>> {
+    let word = value.strip_suffix(' ').unwrap_or(value);
+    if word.is_empty()
+        || !word
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, 'А'..='я' | 'ё' | 'Ё'))
+    {
+        return None;
+    }
+    let text: Text = value.encode_utf16().collect();
+    if text.len() > 20 {
+        return None;
+    }
+    let mut keys = Vec::new();
+    if !add_key_pair(&mut keys, KVK_SPACE, 0, 0, keyboard) {
+        release_events(keys);
+        return None;
+    }
+    // Only the down event carries text. The up event releases the carrier key.
+    unsafe { CGEventKeyboardSetUnicodeString(keys[0], text.len(), text.as_ptr()) };
+    Some(keys)
+}
+
+pub fn release_events(events: Vec<CGEventRef>) {
+    for event in events {
+        cf_release(event);
+    }
+}
+
+pub fn text16(value: &objc2_foundation::NSString) -> Text {
+    crate::app::platform::text(value)
+}
+
+pub fn text_string(value: &[u16]) -> String {
+    String::from_utf16_lossy(value)
+}
+
+impl Drop for TerminalJob {
+    fn drop(&mut self) {
+        for events in [
+            &self.left,
+            &self.right,
+            &self.erase,
+            &self.erase_inserted,
+            &self.paste_keys,
+            &self.probe_delete,
+        ] {
+            for &event in events {
+                cf_release(event);
+            }
+        }
+        if let Some(item) = self.menu_item {
+            cf_release(item);
+        }
+    }
+}
+
+impl TerminalJob {
+    fn focused(&self) -> bool {
+        frontmost_pid() == self.pid
+            && !secure_input()
+            && Focus::capture(
+                self.pid,
+                self.bundle.as_deref(),
+                crate::app::state::own_pid(),
+            )
+            .is_some_and(|fresh| self.focus.matches(&fresh))
+    }
+
+    fn screen(&mut self) -> Option<(Text, usize)> {
+        let snapshot = if self.use_ax_value {
+            self.focus.terminal_value_with_caret()
+        } else {
+            self.focus.terminal_screen_with_caret()
+        };
+        snapshot.map(|(screen, caret)| (text16(&screen), caret))
+    }
+
+    fn restore_line(&self, screen: &[u16], caret: usize) -> bool {
+        let start = self.edit.start();
+        let inserted_end = start + self.after.len();
+        if self.phase == TerminalPhase::Verify
+            && caret == inserted_end
+            && self.after.iter().all(|&unit| unit <= 0x7f)
+            && self.edit.paste_visible(screen)
+        {
+            post_keys(&self.erase_inserted, self.pid);
+            post_keys(&self.right, self.pid);
+            true
+        } else if self.phase == TerminalPhase::Paste
+            && caret == start
+            && self.edit.original_visible(screen)
+        {
+            post_keys(&self.right, self.pid);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn advance(&mut self, phase: TerminalPhase) {
+        self.phase = phase;
+        self.deadline = monotonic() + 1.0;
+    }
+}
+
+impl App {
+    pub fn restore_clipboard(&mut self) {
+        let Some(saved) = self.saved_clipboard.take() else {
+            return;
+        };
+        let pasteboard = NSPasteboard::generalPasteboard();
+        if pasteboard.changeCount() == self.paste_generation {
+            pasteboard.clearContents();
+            if !saved.is_empty() && !pasteboard.writeObjects(&saved) {
+                crate::app::state::log("pasteboard: restoring saved items failed");
+            }
+        }
+    }
+
+    pub fn stage_clipboard(&mut self, after: &str) -> bool {
+        if secure_input() {
+            return false;
+        }
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let generation = pasteboard.changeCount();
+        if self.saved_clipboard.is_none() || generation != self.paste_generation {
+            self.saved_clipboard = None;
+            let mut snapshot = Vec::new();
+            if let Some(items) = pasteboard.pasteboardItems() {
+                let concealed = ns_str("org.nspasteboard.ConcealedType");
+                for old in items.iter() {
+                    let types = old.types();
+                    if types.iter().any(|kind| *kind == *concealed) {
+                        return false;
+                    }
+                    let copy = NSPasteboardItem::new();
+                    for kind in types.iter() {
+                        let Some(data) = old.dataForType(&kind) else {
+                            return false;
+                        };
+                        if !copy.setData_forType(&data, &kind) {
+                            return false;
+                        }
+                    }
+                    snapshot.push(ProtocolObject::from_retained(copy));
+                }
+            }
+            self.saved_clipboard = Some(NSArray::from_retained_slice(&snapshot));
+        }
+        if generation != pasteboard.changeCount() || secure_input() {
+            if generation != self.paste_generation {
+                self.saved_clipboard = None;
+            }
+            return false;
+        }
+        pasteboard.clearContents();
+        let mut written = pasteboard.setString_forType(&ns_str(after), unsafe { NSPasteboardTypeString });
+        if written {
+            // nspasteboard.org markers: clipboard managers must not keep the
+            // temporary text in their history.
+            let empty = objc2_foundation::NSData::new();
+            for marker in ["org.nspasteboard.TransientType", "org.nspasteboard.AutoGeneratedType"] {
+                written &= pasteboard.setData_forType(Some(&empty), &ns_str(marker));
+            }
+        }
+        self.paste_generation = pasteboard.changeCount();
+        if !written {
+            self.restore_clipboard();
+        }
+        written
+    }
+
+    fn replace_in_field(
+        &mut self,
+        proxy: CGEventTapProxy,
+        focus: &Focus,
+        before: &str,
+        after: &str,
+    ) -> SuffixEdit {
+        let mut post_input = |source| {
+            let pid = focus.pid();
+            if secure_input() || frontmost_pid() != pid {
+                return false;
+            }
+            let direct = if focus.exposes_text() {
+                short_word_events(after, self.keyboard)
+            } else {
+                None
+            };
+            let clipboard = direct.is_none();
+            let keys = match direct {
+                Some(keys) => keys,
+                None => {
+                    let mut keys = Vec::new();
+                    if !add_key_pair(
+                        &mut keys,
+                        KVK_ANSI_V,
+                        K_CG_EVENT_FLAG_COMMAND,
+                        0,
+                        self.keyboard,
+                    ) || !self.stage_clipboard(after)
+                    {
+                        release_events(keys);
+                        return false;
+                    }
+                    keys
+                }
+            };
+            // Snapshotting the clipboard can call another application. Recheck
+            // the field and the exact selection immediately before delivery.
+            let ready = Focus::capture(pid, None, crate::app::state::own_pid())
+                .is_some_and(|now| focus.matches(&now) && now.selection_matches(source, before))
+                && (!clipboard
+                    || NSPasteboard::generalPasteboard().changeCount() == self.paste_generation)
+                && !secure_input()
+                && frontmost_pid() == pid;
+            if ready {
+                post_from_tap(proxy, pid, &keys);
+            }
+            release_events(keys);
+            if clipboard {
+                if ready {
+                    self.restore_clipboard_later();
+                } else {
+                    self.restore_clipboard();
+                }
+            }
+            ready
+        };
+        focus.replace_suffix(before, after, Some(&mut post_input))
+    }
+
+    pub fn restore_clipboard_later(&mut self) {
+        let ours = self.paste_generation;
+        let block = block2::RcBlock::new(
+            move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+                crate::app::state::log("timer: clipboard restore");
+                with_app(|state| {
+                    if state.paste_generation == ours {
+                        state.restore_clipboard();
+                    }
+                });
+            },
+        );
+        unsafe {
+            let _ = objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                1.0, false, &block,
+            );
+        }
+    }
+
+    fn finish_terminal(&mut self, previous: Option<String>, replay: bool, allow_submit: bool) {
+        if let Some(timer) = self.terminal_timer.take() {
+            unsafe {
+                let _: () = msg_send![&*timer, invalidate];
+            }
+        }
+        let keys = std::mem::take(&mut self.terminal_keys);
+        let pid = self.terminal_pid;
+        let switched =
+            previous.is_some() && previous != self.layouts.source_id() && frontmost_pid() == pid;
+        // Replay to the terminal that received the physical keys, after the edit.
+        // Avoid replaying regular input into whichever app gained focus meanwhile.
+        for key in keys {
+            let code =
+                unsafe { CGEventGetIntegerValueField(key, K_CG_KEYBOARD_EVENT_KEYCODE) } as u16;
+            if !replay || (!allow_submit && (code == KVK_RETURN || code == KVK_KEYPAD_ENTER)) {
+                cf_release(key);
+                continue;
+            }
+            let flags = unsafe { CGEventGetFlags(key) };
+            let kind = unsafe { CGEventGetType(key) };
+            if switched
+                && kind == K_CG_EVENT_KEY_DOWN
+                && flags & (COMMAND_FLAGS | K_CG_EVENT_FLAG_SECONDARY_FN) == 0
+            {
+                let keyboard = unsafe {
+                    CGEventGetIntegerValueField(key, K_CG_KEYBOARD_EVENT_KEYBOARD_TYPE)
+                } as u32;
+                let keyboard = if keyboard != 0 { keyboard } else { self.keyboard };
+                let c = self.layouts.character_for_key(code, flags, keyboard, false);
+                if c != 0 {
+                    unsafe { CGEventKeyboardSetUnicodeString(key, 1, &c) };
+                }
+            }
+            unsafe {
+                CGEventSetIntegerValueField(
+                    key,
+                    K_CG_EVENT_SOURCE_USER_DATA,
+                    REPLAY_TAG | pid as u32 as i64,
+                );
+                CGEventPost(K_CG_SESSION_EVENT_TAP, key);
+                CFRelease(key);
+            }
+        }
+    }
+
+    pub fn replace_terminal(
+        &mut self,
+        before: &str,
+        after: &str,
+        bundle: Option<String>,
+        focus: Focus,
+        completion: AppliedEdit,
+    ) -> bool {
+        if self.terminal_job.is_some()
+            || before.is_empty()
+            || after.is_empty()
+            || after.chars().count() > 513
+            || after.chars().any(char::is_control)
+        {
+            return false;
+        }
+        let pid = focus.pid();
+        let mut job = TerminalJob {
+            edit: TerminalEdit::new(
+                before.encode_utf16().collect(),
+                after.encode_utf16().collect(),
+            ),
+            phase: TerminalPhase::FindSource,
+            deadline: 0.0,
+            had_caret_at_end: false,
+            observed_motion: false,
+            probe: 0,
+            moved_at: 0.0,
+            use_ax_value: false,
+            menu_item: None,
+            before: before.encode_utf16().collect(),
+            after: after.encode_utf16().collect(),
+            left: Vec::new(),
+            right: Vec::new(),
+            erase: Vec::new(),
+            erase_inserted: Vec::new(),
+            paste_keys: Vec::new(),
+            probe_delete: Vec::new(),
+            pid,
+            focus,
+            bundle,
+            completion: Some(completion),
+        };
+        let keyboard = self.keyboard;
+        if !add_key_pair(&mut job.probe_delete, KVK_DELETE, 0, 0, keyboard)
+            || !add_key_pair(&mut job.paste_keys, KVK_ANSI_V, K_CG_EVENT_FLAG_COMMAND, 0, keyboard)
+        {
+            return false;
+        }
+        for _ in before.chars() {
+            if !add_key_pair(&mut job.left, KVK_LEFT_ARROW, 0, 0, keyboard)
+                || !add_key_pair(&mut job.right, KVK_RIGHT_ARROW, 0, 0, keyboard)
+                || !add_key_pair(&mut job.erase, KVK_DELETE, 0, 0, keyboard)
+            {
+                return false;
+            }
+        }
+        for _ in after.chars() {
+            if !add_key_pair(&mut job.erase_inserted, KVK_DELETE, 0, 0, keyboard) {
+                return false;
+            }
+        }
+        self.terminal_pid = pid;
+        job.deadline = monotonic() + 0.35;
+        self.terminal_job = Some(job);
+        let block = block2::RcBlock::new(
+            move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+                with_app(App::terminal_step);
+            },
+        );
+        let timer = unsafe {
+            objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.018, true, &block)
+        };
+        self.terminal_timer = Some(unsafe { Retained::cast_unchecked(timer) });
+        true
+    }
+
+    fn commit_edit(&mut self, edit: AppliedEdit) {
+        if let Some(first) = layout_character(&edit.changes) {
+            self.layouts.select_for_character(first);
+        }
+        self.recent = edit.recent;
+        self.boundaries = edit.boundaries;
+        if edit.delimiter {
+            self.recent.push(b' ' as u16);
+        }
+        if edit.undo {
+            self.last_line.clear();
+            self.last_changes.clear();
+        } else {
+            self.last_line = self.recent.clone();
+            self.last_changes = edit.changes;
+        }
+        self.word.clear();
+        self.starting_source = None;
+        self.starting_other = None;
+    }
+
+    fn plan_for(
+        &mut self,
+        line: &[u16],
+        typing: bool,
+        bundle: Option<&str>,
+    ) -> PhrasePlan {
+        let mut bounds = self.boundaries;
+        bounds.truncate(line.len());
+        let start = bounds.literal_end;
+        let part = &line[start..];
+        let spelling = bundle.is_some() && !is_terminal(bundle);
+        let prose = spelling
+            && !manual_by_default(bundle)
+            && self.focus.as_ref().is_some_and(Focus::exposes_text);
+        let changes = self.changes(part, prose);
+        let lemma = |word: &[u16]| self.morphology.lemma(word);
+        let guess = |word: &[u16]| spelling_suggestion(word, &self.words, &lemma);
+        let style = if prose {
+            InputStyle::Prose {
+                preceding: &line[..start],
+                guess: &guess,
+                lemma: &lemma,
+            }
+        } else if spelling {
+            InputStyle::Spelling(&guess)
+        } else {
+            InputStyle::Literal
+        };
+        plan_input(part, changes, &self.glossary, &self.typos, style, typing)
+            .in_recent_text(bounds)
+    }
+
+    pub fn append_recent(&mut self, c: u16) {
+        let length = self.recent.len() + 1;
+        macswitcher_core::phrase::append_recent(&mut self.recent, c);
+        let removed = length.saturating_sub(self.recent.len());
+        self.boundaries.remove_prefix(removed);
+    }
+
+    pub fn rewrite(&mut self, proxy: CGEventTapProxy, app_ptr: *mut AnyObject, automatic: bool) -> bool {
+        if !self.word.can_flip() {
+            crate::app::state::log("rewrite: cannot flip");
+            return false;
+        }
+        let undo = self.word.flipped();
+        let expected = if undo {
+            self.starting_other.clone()
+        } else {
+            self.starting_source.clone()
+        };
+        let target = if undo {
+            self.starting_source.clone()
+        } else {
+            self.starting_other.clone()
+        };
+        if (expected.is_some() || target.is_some())
+            && (expected != self.layouts.source_id() || target != self.layouts.other_id())
+        {
+            crate::app::state::log(&format!(
+                "rewrite: layout changed expected={expected:?} target={target:?} src={:?} other={:?}",
+                self.layouts.source_id(),
+                self.layouts.other_id()
+            ));
+            return false;
+        }
+        let pid = unsafe { msg_send![app_ptr, processIdentifier] };
+        let bundle = bundle_id(app_ptr);
+        let mut before = self.word.text(undo);
+        if self.word.trailing_space() {
+            before.push(' ' as u16);
+        }
+        let terminal = is_terminal(bundle.as_deref());
+        let now = Focus::capture(pid, bundle.as_deref(), crate::app::state::own_pid());
+        if let (Some(stored), Some(captured)) = (&self.focus, &now)
+            && !stored.matches(captured) {
+                crate::app::state::log(&format!(
+                    "rewrite: focus changed (stored={} captured={})",
+                    self.focus.is_some(),
+                    captured.element_ptr()
+                ));
+                return false;
+            }
+        let verified = now
+            .as_ref()
+            .is_some_and(|now| now.can_replace(&text_string(&before), automatic, terminal));
+        if !verified {
+            if now.as_ref().is_some_and(|now| now.exposes_text()) {
+                crate::app::state::log(&format!(
+                    "rewrite: can_replace false automatic={automatic} terminal={terminal}"
+                ));
+                return false;
+            }
+            // The app does not expose its text field (Qt/Electron containers,
+            // Tabby) or the AX focus was not available at all. The typed keys
+            // are known, so replace them by simulation.
+            crate::app::state::log("rewrite: no AX text, using key emulation");
+            let desired = if undo {
+                self.word.text(false)
+            } else {
+                self.word.text(true)
+            };
+            return self.rewrite_blind(proxy, &before, desired, self.word.trailing_space());
+        }
+        let mut events: Vec<CGEventRef> = Vec::new();
+        for _ in 0..before.len() {
+            if !add_key_pair(&mut events, KVK_DELETE, 0, 0, self.keyboard) {
+                release_events(events);
+                return false;
+            }
+        }
+        for key in self.word.keys() {
+            if !add_key_pair(
+                &mut events,
+                key.code,
+                key.flags,
+                if undo { key.original } else { key.alternate },
+                self.keyboard,
+            ) {
+                release_events(events);
+                return false;
+            }
+        }
+        if self.word.trailing_space()
+            && !add_key_pair(&mut events, KVK_SPACE, 0, ' ' as u16, self.keyboard)
+        {
+            release_events(events);
+            return false;
+        }
+        if secure_input() || frontmost_pid() != pid {
+            release_events(events);
+            crate::app::state::log(&format!("rewrite: frontmost/secure block front={pid} secure={}", secure_input()));
+            return false;
+        }
+        if !self.layouts.select_other() {
+            release_events(events);
+            crate::app::state::log("rewrite: select_other failed");
+            return false;
+        }
+        for event in &events {
+            unsafe { CGEventTapPostEvent(proxy, *event) };
+        }
+        release_events(events);
+        let old = before;
+        let mut replacement = self.word.text(!undo);
+        if self.word.trailing_space() {
+            replacement.push(' ' as u16);
+        }
+        if self.recent.len() >= old.len() && self.recent[self.recent.len() - old.len()..] == old[..] {
+            let start = self.recent.len() - old.len();
+            self.recent
+                .splice(start..start + old.len(), replacement);
+        } else {
+            self.recent = replacement;
+            self.boundaries = Default::default();
+        }
+        self.last_changes.clear();
+        self.word.flip();
+        true
+    }
+
+    fn rewrite_blind(
+        &mut self,
+        proxy: CGEventTapProxy,
+        before: &[u16],
+        desired: Text,
+        trailing_space: bool,
+    ) -> bool {
+        let pid = self.pid;
+        let mut events: Vec<CGEventRef> = Vec::new();
+        for _ in 0..before.len() {
+            if !add_key_pair(&mut events, KVK_DELETE, 0, 0, self.keyboard) {
+                release_events(events);
+                return false;
+            }
+        }
+        for &c in &desired {
+            let key = self.layouts.key_for_character(c, self.keyboard);
+            if key.original == 0
+                || !add_key_pair(&mut events, key.code, key.flags, c, self.keyboard)
+            {
+                release_events(events);
+                return false;
+            }
+        }
+        if trailing_space
+            && !add_key_pair(&mut events, KVK_SPACE, 0, ' ' as u16, self.keyboard)
+        {
+            release_events(events);
+            return false;
+        }
+        if secure_input() || frontmost_pid() != pid || !self.layouts.select_other() {
+            release_events(events);
+            return false;
+        }
+        for event in &events {
+            unsafe { CGEventTapPostEvent(proxy, *event) };
+        }
+        release_events(events);
+        let mut replacement = desired;
+        if trailing_space {
+            replacement.push(' ' as u16);
+        }
+        if self.recent.len() >= before.len()
+            && self.recent[self.recent.len() - before.len()..] == before[..]
+        {
+            let start = self.recent.len() - before.len();
+            self.recent.splice(start..start + before.len(), replacement);
+        } else {
+            self.recent = replacement;
+            self.boundaries = Default::default();
+        }
+        self.last_changes.clear();
+        self.word.flip();
+        true
+    }
+
+    pub fn rewrite_line(
+        &mut self,
+        proxy: CGEventTapProxy,
+        app_ptr: *mut AnyObject,
+        automatic: bool,
+        undo: bool,
+    ) -> (bool, bool) {
+        let mut reserved = false;
+        let line = if undo {
+            self.last_line.clone()
+        } else {
+            self.recent.clone()
+        };
+        let bundle = bundle_id(app_ptr);
+        let terminal = is_terminal(bundle.as_deref());
+        let mut plan = PhrasePlan::default();
+        if automatic {
+            plan = self.plan_for(&line, true, bundle.as_deref());
+            reserved = !plan.terms.edits.is_empty() || plan.terms.pending != NPOS;
+            if !reserved && plan.layout.is_empty() {
+                return (false, reserved);
+            }
+        }
+        let pid = unsafe { msg_send![app_ptr, processIdentifier] };
+        let now = Focus::capture(pid, bundle.as_deref(), crate::app::state::own_pid());
+        if let (Some(stored), Some(captured)) = (&self.focus, &now)
+            && !stored.matches(captured) {
+                return (false, reserved);
+            }
+        if !automatic && !undo {
+            plan = self.plan_for(&line, false, bundle.as_deref());
+            reserved = !plan.terms.edits.is_empty();
+        }
+        let edits = if undo {
+            inverse_changes(&self.last_changes)
+        } else {
+            combine_changes(plan.layout.clone(), &plan.terms)
+        };
+        if edits.is_empty() {
+            crate::app::state::log("rewrite_line: no edits");
+            return (false, reserved);
+        }
+        crate::app::state::log(&format!(
+            "rewrite_line edits={} first={}..{}",
+            edits.len(),
+            edits[0].start,
+            edits[0].start + edits[0].from.len()
+        ));
+        for edit in &edits {
+            if edit.start + edit.from.len() > line.len()
+                || line[edit.start..edit.start + edit.from.len()] != edit.from[..]
+            {
+                return (false, reserved);
+            }
+        }
+        let first = edits[0].start;
+        let changed = apply_changes(&line, &edits);
+        let before = text_string(&line[first..]);
+        let after = text_string(&changed[first..]);
+        let has_literal = edits.iter().any(|edit| edit.kind != EditKind::Layout);
+        let mut check_start = first;
+        if has_literal {
+            while check_start > 0 && line[check_start - 1] != ' ' as u16 {
+                check_start -= 1;
+            }
+        }
+        let verified = frontmost_pid() == pid
+            && !secure_input()
+            && now
+                .as_ref()
+                .is_some_and(|now| now.can_replace(&text_string(&line[check_start..]), automatic, terminal));
+        if !verified && (has_literal || now.as_ref().is_some_and(Focus::exposes_text)) {
+            return (false, reserved);
+        }
+        let include_space = automatic;
+        let retype_tabby_word = bundle.as_deref() == Some("org.tabby")
+            && include_space
+            && !undo
+            && !self.word.trailing_space()
+            && !self.word.flipped()
+            && can_retype_glossary_word(&line, &self.word.text(false), &edits)
+            && now.as_ref().is_some_and(|current| {
+                current.has_caret()
+                    && self.focus.as_ref().is_some_and(|stored| stored.matches(current))
+            });
+        let mut inserted = after;
+        if include_space {
+            inserted.push(' ');
+        }
+        let field = if verified && !retype_tabby_word {
+            let focus = now.as_ref().expect("verified focus");
+            if terminal && has_literal {
+                // A writable terminal text control can replace a verified suffix directly.
+                focus.replace_suffix(&before, &inserted, None)
+            } else if terminal {
+                SuffixEdit::Unchanged
+            } else {
+                self.replace_in_field(proxy, focus, &before, &inserted)
+            }
+        } else {
+            SuffixEdit::Unchanged
+        };
+        if field == SuffixEdit::Unconfirmed {
+            self.reset();
+            if automatic {
+                self.swallow_key_up = KVK_SPACE as i32;
+            }
+            return (true, reserved);
+        }
+        // As with a physical retype, track the expected text for queued input.
+        // Subsequent field edits (including undo) verify their source again.
+        let direct = matches!(field, SuffixEdit::Written | SuffixEdit::InputPosted);
+        if direct && include_space {
+            self.swallow_key_up = KVK_SPACE as i32;
+        }
+        let mut bounds = self.boundaries;
+        bounds.truncate(line.len());
+        let completion = AppliedEdit {
+            recent: changed,
+            boundaries: bounds.after_edits(&edits, undo),
+            changes: edits.clone(),
+            undo,
+            delimiter: include_space,
+        };
+        if !direct {
+            let russian = |c: u16| (0x410..=0x44f).contains(&c) || c == 0x451;
+            let target_ru = edits.last().and_then(|edit| edit.to.first()).is_some_and(|&c| russian(c));
+            let mixed = edits.iter().any(|edit| edit.to.first().is_some_and(|&c| russian(c) != target_ru));
+            if terminal && (has_literal || mixed) && !retype_tabby_word {
+                let Some(fresh) = now else {
+                    return (false, reserved);
+                };
+                let source = if include_space { format!("{before} ") } else { before };
+                let queued = self.replace_terminal(&source, &inserted, bundle, fresh, completion);
+                return (queued, reserved);
+            } else {
+                if has_literal && !retype_tabby_word {
+                    return (false, reserved);
+                }
+                let mut events: Vec<CGEventRef> = Vec::new();
+                let mut cursor = line.len();
+                for edit in edits.iter().rev() {
+                    let end = edit.start + edit.from.len();
+                    while cursor > end {
+                        if !add_key_pair(&mut events, KVK_LEFT_ARROW, 0, 0, self.keyboard) {
+                            release_events(events);
+                            return (false, reserved);
+                        }
+                        cursor -= 1;
+                    }
+                    for _ in 0..edit.from.len() {
+                        if !add_key_pair(&mut events, KVK_DELETE, 0, 0, self.keyboard) {
+                            release_events(events);
+                            return (false, reserved);
+                        }
+                    }
+                    for &c in &edit.to {
+                        let key = self.layouts.key_for_character(c, self.keyboard);
+                        if key.original == 0
+                            || !add_key_pair(&mut events, key.code, key.flags, c, self.keyboard)
+                        {
+                            release_events(events);
+                            return (false, reserved);
+                        }
+                    }
+                }
+                while cursor < line.len() {
+                    if !add_key_pair(&mut events, KVK_RIGHT_ARROW, 0, 0, self.keyboard) {
+                        release_events(events);
+                        return (false, reserved);
+                    }
+                    cursor += 1;
+                }
+                // Post the delimiter in the same batch, after switching the input
+                // source. Passing through the original event can lose the space
+                // while the terminal is processing the layout change.
+                if include_space
+                    && !add_key_pair(&mut events, KVK_SPACE, 0, b' ' as u16, self.keyboard)
+                {
+                    release_events(events);
+                    return (false, reserved);
+                }
+                let focus_unchanged = !secure_input()
+                    && frontmost_pid() == pid
+                    && now.as_ref().is_none_or(|focus| {
+                        Focus::capture(pid, bundle.as_deref(), crate::app::state::own_pid())
+                            .is_some_and(|fresh| {
+                                focus.matches(&fresh) && (!retype_tabby_word || fresh.has_caret())
+                            })
+                    });
+                let source_ready = focus_unchanged && edits.last().and_then(|edit| edit.to.first())
+                        .is_some_and(|&c| self.layouts.select_for_character(c));
+                if !source_ready {
+                    release_events(events);
+                    return (false, reserved);
+                }
+                if retype_tabby_word {
+                    post_from_tap(proxy, pid, &events);
+                } else if terminal {
+                    post_keys(&events, pid);
+                } else {
+                    for event in &events {
+                        unsafe { CGEventTapPostEvent(proxy, *event) };
+                    }
+                }
+                release_events(events);
+                if include_space {
+                    self.swallow_key_up = KVK_SPACE as i32;
+                }
+            }
+        }
+        self.commit_edit(completion);
+        self.focus = now;
+        (true, reserved)
+    }
+
+    pub fn terminal_step(&mut self) {
+        let Some(mut job) = self.terminal_job.take() else {
+            return;
+        };
+        let focused = job.focused();
+        let expired = monotonic() >= job.deadline;
+        let snapshot = if focused && (!expired || job.phase != TerminalPhase::FindSource) {
+            job.screen()
+        } else {
+            None
+        };
+        if let Some((screen, caret)) = &snapshot {
+            let confirmed = job.phase == TerminalPhase::ConfirmErase
+                && job.edit.replacement_visible(screen, *caret);
+            if confirmed && job.focused() {
+                self.terminal_warning = false;
+                self.restore_clipboard_later();
+                let previous = self.layouts.source_id();
+                if let Some(completion) = job.completion.take() {
+                    self.commit_edit(completion);
+                }
+                self.finish_terminal(previous, true, true);
+                return;
+            }
+            if job.phase == TerminalPhase::ConfirmRestore
+                && job.edit.original_restored(screen, *caret)
+                && job.focused()
+            {
+                self.terminal_warning = false;
+                self.restore_clipboard_later();
+                self.finish_terminal(None, true, false);
+                self.reset();
+                return;
+            }
+        }
+        if focused && !expired && monotonic() < job.deadline {
+            if let Some((screen, caret)) = &snapshot
+                && !self.advance_terminal(&mut job, screen, *caret) {
+                    self.abort_terminal(job, true, snapshot);
+                    return;
+                }
+            self.terminal_job = Some(job);
+            return;
+        }
+        if expired && focused && job.phase == TerminalPhase::FindSource
+            && job.bundle.as_deref() == Some("org.tabby")
+        {
+            // Tabby's focused textarea may expose only its keyboard proxy.
+            // Try the terminal area in the same window before abandoning the edit.
+            let (before, after) = (&job.before, &job.after);
+            let candidate = job.focus.terminal_window_value(|screen, caret| {
+                let mut edit = TerminalEdit::new(before.clone(), after.clone());
+                caret != NPOS
+                    && edit.locate(screen, caret)
+                    && caret == edit.start() + before.len()
+            });
+            if let Some((screen, caret)) = candidate {
+                job.use_ax_value = true;
+                if self.advance_terminal(&mut job, &screen, caret) {
+                    self.terminal_job = Some(job);
+                    return;
+                }
+            }
+        }
+        self.abort_terminal(job, true, snapshot);
+    }
+
+    // A true result keeps the job alive until the next snapshot or deadline.
+    fn advance_terminal(&mut self, job: &mut TerminalJob, screen: &[u16], caret: usize) -> bool {
+        crate::app::state::log(&format!(
+            "terminal_step: phase={:?} screen_len={} caret={caret}",
+            job.phase,
+            screen.len()
+        ));
+        match job.phase {
+            TerminalPhase::FindSource => {
+                let mut caret = caret;
+                if !job.edit.locate(screen, caret) {
+                    let Some((value, value_caret)) = job.focus.terminal_value_with_caret() else {
+                        return true;
+                    };
+                    if !job.edit.locate(&text16(&value), value_caret) {
+                        return true;
+                    }
+                    job.use_ax_value = true;
+                    caret = value_caret;
+                }
+                if !job.focused() || !self.stage_clipboard(&text_string(&job.after)) {
+                    return false;
+                }
+                job.menu_item = job.focus.paste_menu_item();
+                if !job.focused() {
+                    self.restore_clipboard();
+                    return false;
+                }
+                job.had_caret_at_end = caret == job.edit.start() + job.before.len();
+                post_keys(&job.left, job.pid);
+                job.moved_at = monotonic();
+                job.advance(TerminalPhase::Paste);
+            }
+            TerminalPhase::Paste => {
+                if NSPasteboard::generalPasteboard().changeCount() != self.paste_generation {
+                    return false;
+                }
+                if !job.edit.original_visible(screen) {
+                    return true;
+                }
+                job.observed_motion = job.had_caret_at_end && caret == job.edit.start();
+                if !job.observed_motion
+                    && (job.had_caret_at_end || monotonic() - job.moved_at < 0.06)
+                {
+                    return true;
+                }
+                if !job.focused()
+                    || NSPasteboard::generalPasteboard().changeCount() != self.paste_generation
+                {
+                    return false;
+                }
+                let menu_accepted = job.menu_item.is_some_and(|item| {
+                    let result = unsafe { AXUIElementPerformAction(item, consts().press) };
+                    result == K_AX_ERROR_SUCCESS || result == K_AX_ERROR_CANNOT_COMPLETE
+                });
+                if !menu_accepted {
+                    post_keys(&job.paste_keys, job.pid);
+                }
+                job.advance(TerminalPhase::Verify);
+            }
+            TerminalPhase::Verify => {
+                if !job.edit.paste_visible(screen)
+                    || (job.observed_motion && caret != job.edit.start() + job.after.len())
+                {
+                    return true;
+                }
+                if !job.focused() {
+                    return false;
+                }
+                if job.observed_motion {
+                    post_keys(&job.right, job.pid);
+                } else {
+                    // In a screen-only terminal the probe proves where Right landed.
+                    let (code, character) = if job.edit.probe_visible(screen, b'1' as u16) {
+                        (KVK_ANSI_2, b'2' as u16)
+                    } else {
+                        (KVK_ANSI_1, b'1' as u16)
+                    };
+                    let mut probe_keys = Vec::new();
+                    let ready = add_key_pair(&mut probe_keys, code, 0, character, self.keyboard);
+                    if ready {
+                        job.probe = character;
+                        post_keys(&job.right, job.pid);
+                        post_keys(&probe_keys, job.pid);
+                    }
+                    release_events(probe_keys);
+                    if !ready {
+                        return false;
+                    }
+                }
+                job.advance(TerminalPhase::EraseOriginal);
+            }
+            TerminalPhase::EraseOriginal => {
+                if !job.edit.paste_visible(screen)
+                    || (job.observed_motion && caret != job.edit.start() + job.after.len() + job.before.len())
+                    || (!job.observed_motion && !job.edit.probe_visible(screen, job.probe))
+                {
+                    return true;
+                }
+                if !job.focused() {
+                    return false;
+                }
+                if !job.observed_motion {
+                    post_keys(&job.probe_delete, job.pid);
+                }
+                post_keys(&job.erase, job.pid);
+                job.advance(TerminalPhase::ConfirmErase);
+            }
+            TerminalPhase::ConfirmErase | TerminalPhase::ConfirmRestore => {}
+        }
+        true
+    }
+
+    pub fn cancel_terminal(&mut self) {
+        let Some(mut job) = self.terminal_job.take() else {
+            return;
+        };
+        let snapshot = if job.phase != TerminalPhase::FindSource && job.focused() {
+            job.screen()
+        } else {
+            None
+        };
+        self.abort_terminal(job, false, snapshot);
+    }
+
+    fn abort_terminal(
+        &mut self,
+        mut job: TerminalJob,
+        timer_failure: bool,
+        snapshot: Option<(Text, usize)>,
+    ) {
+        crate::app::state::log(&format!(
+            "terminal: abort phase={:?} timer={timer_failure} focused={}",
+            job.phase,
+            job.focused()
+        ));
+        let focused = job.focused();
+        let untouched = job.phase == TerminalPhase::FindSource;
+        let confirmed = job.phase == TerminalPhase::ConfirmErase
+            && snapshot
+                .as_ref()
+                .is_some_and(|(screen, caret)| job.edit.replacement_visible(screen, *caret));
+        if !untouched {
+            // A cancellation from a click or navigation key can change the caret
+            // before synthetic events arrive. Only a timer failure can retry.
+            if timer_failure
+                && focused
+                && snapshot
+                    .as_ref()
+                    .is_some_and(|(screen, caret)| job.restore_line(screen, *caret))
+            {
+                job.advance(TerminalPhase::ConfirmRestore);
+                self.terminal_job = Some(job);
+                return;
+            }
+            self.terminal_warning = !confirmed;
+            if job.phase == TerminalPhase::Paste {
+                self.restore_clipboard();
+            } else {
+                self.restore_clipboard_later();
+            }
+        }
+        if timer_failure && untouched && focused
+            && job.completion.as_ref().is_some_and(|edit| edit.delimiter)
+        {
+            self.append_recent(b' ' as u16);
+            self.word.space();
+        }
+        self.finish_terminal(None, focused, timer_failure && untouched);
+        if timer_failure && (!untouched || !focused) {
+            self.reset();
+        }
+    }
+
+}
+
+pub fn bundle_id(app_ptr: *mut AnyObject) -> Option<String> {
+    unsafe {
+        let value: *mut objc2_foundation::NSString = msg_send![app_ptr, bundleIdentifier];
+        if value.is_null() {
+            None
+        } else {
+            Some((*value).to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventKeyboardGetUnicodeString(
+            event: CGEventRef,
+            capacity: usize,
+            length: *mut usize,
+            text: *mut u16,
+        );
+    }
+
+    #[test]
+    fn short_word_and_space_share_one_unicode_key_down() {
+        for word in ["push ", "привет ", "Push", "ё", "abcdefghijklmnopqrs "] {
+            let events = short_word_events(word, 0).expect("short word");
+            assert_eq!(events.len(), 2);
+            unsafe {
+                assert_eq!(CGEventGetType(events[0]), K_CG_EVENT_KEY_DOWN);
+                assert_eq!(CGEventGetType(events[1]), K_CG_EVENT_KEY_UP);
+                let mut text = [0u16; 20];
+                let mut length = 0;
+                CGEventKeyboardGetUnicodeString(
+                    events[0],
+                    text.len(),
+                    &mut length,
+                    text.as_mut_ptr(),
+                );
+                assert_eq!(String::from_utf16(&text[..length]).unwrap(), word);
+                for &event in &events {
+                    assert_eq!(
+                        CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA),
+                        EVENT_TAG
+                    );
+                }
+            }
+            release_events(events);
+        }
+        for word in [
+            "",
+            " ",
+            "two words ",
+            "push  ",
+            "abcdefghijklmnopqrst ",
+            "push\n",
+        ] {
+            assert!(short_word_events(word, 0).is_none());
+        }
+    }
+}
