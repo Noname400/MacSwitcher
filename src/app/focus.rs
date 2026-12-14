@@ -622,23 +622,36 @@ fn replace_field_suffix(
     } else {
         old
     };
+    // Wait only while AX still publishes our previous range. Never repeat
+    // a selection write or overwrite a different user selection.
+    let settled = |previous| {
+        let start = std::time::Instant::now();
+        let budget = if field.delayed_selection() { 52 } else { 3 };
+        let mut range = field.selection();
+        while range == Some(previous) && start.elapsed().as_millis() < budget {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            range = field.selection();
+        }
+        range
+    };
+    let restore_caret = || {
+        if field.select(old) && settled(source) == Some(old) {
+            SuffixEdit::Unchanged
+        } else {
+            SuffixEdit::Unconfirmed
+        }
+    };
     // Undo our selection only before submitting an edit, while we still own it.
     let restore = || match field.selection() {
         Some(current) if current == old => SuffixEdit::Unchanged,
-        Some(current) if current == source && field.select(old) => SuffixEdit::Unchanged,
+        Some(current) if current == source => restore_caret(),
         _ => SuffixEdit::Unconfirmed,
     };
     // Hosts that publish selection asynchronously may still report the old
     // caret after accepting our selection. Withdraw it explicitly, so a
     // fallback that deletes by key cannot hit a selection that lands late.
     let withdraw = || match field.selection() {
-        Some(current) if current == old || current == source => {
-            if field.select(old) && field.selection() == Some(old) {
-                SuffixEdit::Unchanged
-            } else {
-                SuffixEdit::Unconfirmed
-            }
-        }
+        Some(current) if current == old || current == source => restore_caret(),
         _ => SuffixEdit::Unconfirmed,
     };
     if source.length != length {
@@ -654,15 +667,11 @@ fn replace_field_suffix(
             return withdraw();
         }
     }
-    // Some editors publish the original caret briefly after AXSelect.
-    // Retry the read only, never a write or a different user selection.
-    let start = std::time::Instant::now();
-    let mut range = field.selection();
-    let budget = if field.delayed_selection() { 22 } else { 3 };
-    while old.length == 0 && range == Some(old) && start.elapsed().as_millis() < budget {
-        std::thread::sleep(std::time::Duration::from_millis(3));
-        range = field.selection();
-    }
+    let range = if old.length == 0 {
+        settled(old)
+    } else {
+        field.selection()
+    };
     let selected = range == Some(source);
     if !selected || !field.selected_matches(source, suffix) {
         crate::app::state::log(&format!(
@@ -795,6 +804,8 @@ mod tests {
         caret: Cell<CFRange>,
         published: RefCell<Option<(Vec<u16>, CFRange)>>,
         stale_once: Cell<Option<CFRange>>,
+        publish_after: Cell<Option<std::time::Instant>>,
+        restoring: Cell<Option<CFRange>>,
         writable: bool,
     }
 
@@ -806,6 +817,8 @@ mod tests {
                 caret: Cell::new(CFRange::make(prefix.encode_utf16().count() as isize, 0)),
                 published: RefCell::new(None),
                 stale_once: Cell::new(None),
+                publish_after: Cell::new(None),
+                restoring: Cell::new(None),
                 writable,
             }
         }
@@ -840,7 +853,23 @@ mod tests {
     }
 
     impl TextField for Editor {
+        fn delayed_selection(&self) -> bool {
+            self.publish_after.get().is_some()
+        }
+
         fn selection(&self) -> Option<CFRange> {
+            if let Some(previous) = self.restoring.take() {
+                return Some(previous);
+            }
+            if self.caret.get().length > 0
+                && self
+                    .publish_after
+                    .get()
+                    .is_some_and(|t| t > std::time::Instant::now())
+            {
+                let selected = self.caret.get();
+                return Some(CFRange::make(selected.location + selected.length, 0));
+            }
             if self.caret.get().length > 0
                 && let Some(old) = self.stale_once.take()
             {
@@ -855,6 +884,9 @@ mod tests {
         }
 
         fn select(&self, range: CFRange) -> bool {
+            if self.delayed_selection() && range.length == 0 {
+                self.restoring.set(Some(self.caret.get()));
+            }
             self.caret.set(range);
             true
         }
@@ -881,6 +913,41 @@ mod tests {
             self.accept_with_stale_ax(text);
             true
         }
+    }
+
+    #[test]
+    fn composer_releases_space_when_delivery_is_cancelled() {
+        let editor = Editor::new(false);
+        editor.publish_after.set(Some(std::time::Instant::now()));
+        let result = replace_field_suffix(&editor, "пуш", "push ", Some(&mut |_| false));
+        assert_eq!(result, SuffixEdit::Unchanged);
+        assert_eq!(editor.selection(), Some(editor.caret.get()));
+        editor.insert(" ");
+        assert_eq!(
+            String::from_utf16_lossy(&editor.value.borrow()),
+            "🙂 проверка системы на пуш хвост"
+        );
+    }
+
+    #[test]
+    fn delayed_composer_keeps_space_after_punctuation() {
+        let editor = Editor::new(false);
+        *editor.value.borrow_mut() = "cjukfcty!".encode_utf16().collect();
+        editor.caret.set(CFRange::make(9, 0));
+        editor.publish_after.set(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(34),
+        ));
+        let result = replace_field_suffix(
+            &editor,
+            "cjukfcty!",
+            "согласен! ",
+            Some(&mut |_| {
+                editor.insert("согласен! ");
+                true
+            }),
+        );
+        assert_eq!(result, SuffixEdit::InputPosted);
+        assert_eq!(String::from_utf16_lossy(&editor.value.borrow()), "согласен! ");
     }
 
     #[test]

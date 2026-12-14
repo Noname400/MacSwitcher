@@ -321,6 +321,8 @@ fn mixed_kit_sentence_at_live_word_boundaries() {
     };
 
     for (prose, input, expected) in [
+        (true, "cjukfcty!", "согласен!"),
+        (true, "gecnm", "пусть"),
         (
             true,
             "сегодня нужно снова инфомраиця",

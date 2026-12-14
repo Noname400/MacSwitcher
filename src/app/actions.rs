@@ -22,12 +22,29 @@ pub const REPLAY_TAG: i64 = 0x4D53_5251_0000_0000;
 pub const COMMAND_FLAGS: u64 = K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_ALTERNATE | K_CG_EVENT_FLAG_CONTROL;
 pub const CASE_FLAGS: u64 = K_CG_EVENT_FLAG_SHIFT | K_CG_EVENT_FLAG_ALPHA_SHIFT;
 
+// A delayed selection may land on the first Backspace. Never erase by
+// count in the Hermes composer, even when AX temporarily disappears.
+fn allow_key_retype(bundle: Option<&str>) -> bool {
+    bundle != Some("com.nousresearch.hermes")
+}
+
 fn retype_target(bundle: Option<&str>, caret: bool, window_only: bool) -> bool {
     match bundle {
         Some("org.tabby") => caret || window_only,
         Some("com.google.Chrome") => window_only,
         _ => false,
     }
+}
+
+// Hermes can drop trailing whitespace from a composed Unicode event.
+// Post the replacement at the tap, then pass the actual Space through.
+// Manual corrections and undo already carry their own exact suffix.
+fn field_payload(mut after: String, automatic: bool, bundle: Option<&str>) -> (String, bool) {
+    let consume_space = automatic && bundle != Some("com.nousresearch.hermes");
+    if consume_space {
+        after.push(' ');
+    }
+    (after, consume_space)
 }
 
 fn source_wait(tabby_window: bool) -> f64 {
@@ -81,6 +98,9 @@ fn post_from_tap(proxy: CGEventTapProxy, pid: i32, events: &[CGEventRef]) {
 // structured text use the app's normal paste command.
 fn short_word_events(value: &str, keyboard: u32) -> Option<Vec<CGEventRef>> {
     let word = value.strip_suffix(' ').unwrap_or(value);
+    // Keep punctuation and the delimiter in the same edit. Pasting a
+    // punctuated word through a rich editor may normalize its whitespace.
+    let word = word.trim_end_matches(['!', '?', '.', ',', ':', ';', '…']);
     if word.is_empty()
         || !word
             .chars()
@@ -573,6 +593,30 @@ impl App {
         let verified = now
             .as_ref()
             .is_some_and(|now| now.can_replace(&text_string(&before), automatic, terminal));
+        if !allow_key_retype(bundle.as_deref()) {
+            let Some(focus) = now
+                .as_ref()
+                .filter(|f| verified && f.exposes_text() && f.has_caret())
+            else {
+                return false;
+            };
+            let mut desired = self.word.text(!undo);
+            if self.word.trailing_space() {
+                desired.push(b' ' as u16);
+            }
+            match self.replace_in_field(proxy, focus, &text_string(&before), &text_string(&desired)) {
+                SuffixEdit::InputPosted | SuffixEdit::Written => {
+                    self.layouts.select_other();
+                    self.finish_word_flip(&before, desired);
+                    return true;
+                }
+                SuffixEdit::Unchanged => return false,
+                _ => {
+                    self.reset();
+                    return true;
+                }
+            }
+        }
         if !verified {
             if now.as_ref().is_some_and(|now| now.exposes_text()) {
                 crate::app::state::log(&format!(
@@ -631,11 +675,15 @@ impl App {
             unsafe { CGEventTapPostEvent(proxy, *event) };
         }
         release_events(events);
-        let old = before;
         let mut replacement = self.word.text(!undo);
         if self.word.trailing_space() {
             replacement.push(' ' as u16);
         }
+        self.finish_word_flip(&before, replacement);
+        true
+    }
+
+    fn finish_word_flip(&mut self, old: &[u16], replacement: Text) {
         if self.recent.len() >= old.len() && self.recent[self.recent.len() - old.len()..] == old[..] {
             let start = self.recent.len() - old.len();
             self.recent.splice(start..start + old.len(), replacement);
@@ -645,7 +693,6 @@ impl App {
         }
         self.last_changes.clear();
         self.word.flip();
-        true
     }
 
     fn rewrite_blind(
@@ -686,16 +733,7 @@ impl App {
         if trailing_space {
             replacement.push(' ' as u16);
         }
-        if self.recent.len() >= before.len() && self.recent[self.recent.len() - before.len()..] == before[..]
-        {
-            let start = self.recent.len() - before.len();
-            self.recent.splice(start..start + before.len(), replacement);
-        } else {
-            self.recent = replacement;
-            self.boundaries = Default::default();
-        }
-        self.last_changes.clear();
-        self.word.flip();
+        self.finish_word_flip(before, replacement);
         true
     }
 
@@ -792,10 +830,7 @@ impl App {
         if now.is_none() && matches!(bundle.as_deref(), Some("org.tabby" | "com.google.Chrome")) {
             return (false, reserved);
         }
-        let mut inserted = after;
-        if include_space {
-            inserted.push(' ');
-        }
+        let (inserted, consume_space) = field_payload(after, automatic, bundle.as_deref());
         let field = if verified && !retype_word {
             let focus = now.as_ref().expect("verified focus");
             if terminal && has_literal {
@@ -809,10 +844,13 @@ impl App {
         } else {
             SuffixEdit::Unchanged
         };
-        if bundle.as_deref() == Some("com.nousresearch.hermes") {
+        if !allow_key_retype(bundle.as_deref()) {
             crate::app::state::log(&format!(
                 "rewrite_line: Hermes verified={verified} result={field:?}"
             ));
+            if field == SuffixEdit::Unchanged {
+                return (false, true);
+            }
         }
         if field == SuffixEdit::Accepted {
             // The text is replaced; only the readback lags. Follow it with
@@ -839,7 +877,7 @@ impl App {
         // As with a physical retype, track the expected text for queued input.
         // Subsequent field edits (including undo) verify their source again.
         let direct = matches!(field, SuffixEdit::Written | SuffixEdit::InputPosted);
-        if direct && include_space {
+        if direct && consume_space {
             self.swallow_key_up = KVK_SPACE as i32;
         }
         let mut bounds = self.boundaries;
@@ -1206,6 +1244,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn composer_keeps_physical_space_out_of_the_replacement() {
+        let host = Some("com.nousresearch.hermes");
+        for word in ["согласен", "согласен!", "пусть", "два слова"] {
+            let (payload, consumed) = field_payload(word.into(), true, host);
+            assert_eq!(payload, word);
+            assert!(!consumed);
+            assert_eq!(field_payload(word.into(), true, None), (format!("{word} "), true));
+        }
+        assert_eq!(
+            field_payload("cjukfcty ".into(), false, host),
+            ("cjukfcty ".into(), false)
+        );
+    }
+
+    #[test]
+    fn hermes_requires_verified_replacement_without_backspaces() {
+        let host = Some("com.nousresearch.hermes");
+        assert!(!allow_key_retype(host));
+        assert!(allow_key_retype(Some("org.tabby")));
+    }
+
+    #[test]
     fn unavailable_terminal_does_not_hold_the_next_word() {
         assert!(source_wait(true) < 0.1);
         assert_eq!(source_wait(false), 0.35);
@@ -1233,7 +1293,15 @@ mod tests {
 
     #[test]
     fn short_word_and_space_share_one_unicode_key_down() {
-        for word in ["push ", "привет ", "Push", "ё", "abcdefghijklmnopqrs "] {
+        for word in [
+            "push ",
+            "привет ",
+            "Push",
+            "ё",
+            "abcdefghijklmnopqrs ",
+            "согласен! ",
+            "пусть ",
+        ] {
             let events = short_word_events(word, 0).expect("short word");
             assert_eq!(events.len(), 2);
             unsafe {
@@ -1252,7 +1320,16 @@ mod tests {
             }
             release_events(events);
         }
-        for word in ["", " ", "two words ", "push  ", "abcdefghijklmnopqrst ", "push\n"] {
+        for word in [
+            "",
+            " ",
+            "! ",
+            "a!b ",
+            "two words ",
+            "push  ",
+            "abcdefghijklmnopqrst ",
+            "push\n",
+        ] {
             assert!(short_word_events(word, 0).is_none());
         }
     }
