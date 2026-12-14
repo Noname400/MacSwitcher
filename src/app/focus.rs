@@ -152,17 +152,26 @@ fn read_suffix(mut check: impl FnMut() -> bool, retry: bool) -> bool {
     check()
 }
 
+pub struct ProtectedInput;
+
 impl Focus {
     pub fn capture(pid: i32, bundle: Option<&str>, own_pid: i32) -> Option<Focus> {
-        // SAFETY: secure input state is a Carbon query.
-        if pid == own_pid || unsafe { IsSecureEventInputEnabled() } {
-            return None;
+        Self::checked_capture(pid, bundle, own_pid).ok().flatten()
+    }
+
+    /// Only an unavailable AX tree may be retried. Protected input cancels the word.
+    pub fn checked_capture(
+        pid: i32,
+        bundle: Option<&str>,
+        own_pid: i32,
+    ) -> Result<Option<Focus>, ProtectedInput> {
+        if pid == own_pid || crate::app::state::secure_input() {
+            return Err(ProtectedInput);
         }
         // SAFETY: creating an accessibility object for a running process.
         let application = unsafe { AXUIElementCreateApplication(pid) };
         if application.is_null() {
-            crate::app::state::log("capture: AXUIElementCreateApplication returned null");
-            return None;
+            return Ok(None);
         }
         unsafe { AXUIElementSetMessagingTimeout(application, 0.035) };
         let error;
@@ -188,7 +197,7 @@ impl Focus {
                 if last != pid || now - time > 30.0 {
                     request.set((pid, now));
                     super::request_tree(application);
-                    crate::app::state::log(&format!("focus: request tree error={error} bundle={bundle:?}"));
+                    crate::app::state::log(&format!("focus: request tree error={error}"));
                 }
             });
         }
@@ -196,7 +205,7 @@ impl Focus {
             element = attr_value(application, consts().focus_window);
         }
         cf_release(application);
-        let element = element?;
+        let Some(element) = element else { return Ok(None) };
 
         unsafe { AXUIElementSetMessagingTimeout(element, 0.035) };
         let role = attr_string(element, consts().role);
@@ -205,21 +214,21 @@ impl Focus {
         });
         if role.is_none() || secure {
             cf_release(element);
-            return None;
+            return if secure { Err(ProtectedInput) } else { Ok(None) };
         }
         let role = role.unwrap().to_string();
         let text_role = matches!(
             role.as_str(),
             "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
         );
-        Some(Focus {
+        Ok(Some(Focus {
             hermes: bundle == Some("com.nousresearch.hermes"),
             pid,
             element,
             window_only,
             text_role,
             terminal_area: None,
-        })
+        }))
     }
 
     pub fn debug_dump(&self) -> String {
@@ -229,31 +238,17 @@ impl Focus {
         let subrole = attr_string(self.element, consts().subrole)
             .map(|value| value.to_string())
             .unwrap_or_default();
-        let range = attr_range(self.element, consts().selected_range)
-            .map(|range| format!("{}..{}", range.location, range.location + range.length))
-            .unwrap_or_else(|| "none".into());
-        let visible = attr_range(self.element, consts().visible_range)
-            .map(|range| format!("{}..{}", range.location, range.location + range.length))
-            .unwrap_or_else(|| "none".into());
-        let value = attr_string(self.element, consts().value)
-            .map(|value| value.length())
-            .unwrap_or(0);
-        let before = self.text_before_caret().unwrap_or_else(|| "<none>".into());
         format!(
-            "role={role} subrole={subrole} window_only={} text_role={} selected={range} visible={visible} value_len={value} before_caret={before:?}",
-            self.window_only, self.text_role
+            "role={role} subrole={subrole} window_only={} text_role={} caret={}",
+            self.window_only,
+            self.text_role,
+            self.has_caret()
         )
     }
 
-    /// Whether the focused element is a real text control. Containers (Qt
-    /// split groups, Electron wrappers) cannot verify text, so the caller may
-    /// fall back to simulating keys.
+    /// Whether the focused element exposes a text control.
     pub fn exposes_text(&self) -> bool {
         self.text_role && std::env::var_os("MACSWITCHER_FORCE_BLIND").is_none()
-    }
-
-    pub fn element_ptr(&self) -> usize {
-        self.element as usize
     }
 
     pub fn pid(&self) -> i32 {
@@ -442,35 +437,6 @@ impl Focus {
         result
     }
 
-    pub fn selected_phrase(&self) -> Option<String> {
-        let range = attr_range(self.element, consts().selected_range)?;
-        if !(1..=512).contains(&range.length) {
-            return None;
-        }
-        let value = attr_string(self.element, consts().selected_text)?;
-        (value.length() as isize == range.length).then(|| value.to_string())
-    }
-
-    pub fn text_before_caret(&self) -> Option<String> {
-        let range = attr_range(self.element, consts().selected_range)?;
-        if range.length != 0 || range.location <= 0 {
-            return None;
-        }
-        let count = range.location.min(256);
-        let part = CFRange::make(range.location - count, count);
-        let raw = ax_characters(self.element, part)?;
-        let raw_string = raw.to_string();
-        let line = raw_string
-            .rsplit(['\n', '\r'])
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        if count < range.location && line.len() == raw_string.len() {
-            return line.find(' ').map(|at| line[at + 1..].to_string());
-        }
-        Some(line)
-    }
-
     pub fn replace_suffix(
         &self,
         suffix: &str,
@@ -487,11 +453,8 @@ impl Focus {
         self.selection() == Some(source) && self.selected_matches(source, text)
     }
 
-    pub fn can_replace(&self, suffix: &str, automatic: bool, terminal: bool) -> bool {
-        if terminal {
-            return true;
-        }
-        if std::env::var_os("MACSWITCHER_FORCE_BLIND").is_some() {
+    pub fn can_replace(&self, suffix: &str, automatic: bool) -> bool {
+        if !self.exposes_text() || suffix.is_empty() {
             return false;
         }
         read_suffix(
@@ -502,11 +465,7 @@ impl Focus {
 
     fn suffix_matches(&self, suffix: &str, automatic: bool) -> bool {
         let Some(range) = attr_range(self.element, consts().selected_range) else {
-            crate::app::state::log(&format!(
-                "can_replace: no selected range text_role={} automatic={automatic}",
-                self.text_role
-            ));
-            return !automatic && self.text_role;
+            return false;
         };
         let suffix_length = suffix.encode_utf16().count() as isize;
         if range.length != 0 || range.location < suffix_length {
@@ -521,8 +480,7 @@ impl Focus {
         }
         let requested = CFRange::make(start, range.location - start);
         let Some(text) = ax_characters(self.element, requested) else {
-            crate::app::state::log("can_replace: no text value");
-            return !automatic && self.text_role;
+            return false;
         };
         let mut actual = text.to_string();
         if check_boundary {
@@ -587,6 +545,13 @@ impl TextField for Focus {
     }
 
     fn write_selection(&self, text: &str) -> bool {
+        if crate::app::state::secure_input()
+            || crate::app::state::frontmost_pid() != self.pid
+            || !Self::capture(self.pid, None, crate::app::state::own_pid())
+                .is_some_and(|fresh| self.matches(&fresh))
+        {
+            return false;
+        }
         let value = ns_str(text);
         // A timeout may mean the host has already accepted the write.
         let error = unsafe {
@@ -609,33 +574,51 @@ fn replace_field_suffix(
     let Some(old) = field.selection() else {
         return SuffixEdit::Unchanged;
     };
+    // The planner checked a collapsed caret. A new selection belongs to the user.
+    if old.length != 0 {
+        return SuffixEdit::Unchanged;
+    }
     let writable = field.writable();
     if suffix.is_empty() || replacement.is_empty() || (!writable && post_input.is_none()) {
         return SuffixEdit::Unchanged;
     }
     let length = suffix.encode_utf16().count() as isize;
-    let source = if old.length == 0 {
-        if old.location < length {
-            return SuffixEdit::Unchanged;
-        }
-        CFRange::make(old.location - length, length)
-    } else {
-        old
-    };
-    // Wait only while AX still publishes our previous range. Never repeat
-    // a selection write or overwrite a different user selection.
-    let settled = |previous| {
-        let start = std::time::Instant::now();
-        let budget = if field.delayed_selection() { 52 } else { 3 };
+    if old.location < length {
+        return SuffixEdit::Unchanged;
+    }
+    let source = CFRange::make(old.location - length, length);
+    // Bound both AX round trips and sleep time. Withdrawal must not start
+    // another full Hermes wait when the original selection never appeared.
+    let started = std::time::Instant::now();
+    let settled = |previous, restoring: bool| {
+        use std::time::Duration;
+        let delayed = field.delayed_selection();
+        let waits: &[u64] = if restoring || !delayed {
+            &[3]
+        } else {
+            &[2, 4, 7, 10, 13, 16]
+        };
+        let budget = Duration::from_millis(match (delayed, restoring) {
+            (true, true) => 56,
+            (true, false) => 52,
+            _ => 6,
+        });
         let mut range = field.selection();
-        while range == Some(previous) && start.elapsed().as_millis() < budget {
-            std::thread::sleep(std::time::Duration::from_millis(3));
+        for &millis in waits {
+            if range != Some(previous) {
+                break;
+            }
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() && !restoring {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(millis).min(remaining));
             range = field.selection();
         }
         range
     };
     let restore_caret = || {
-        if field.select(old) && settled(source) == Some(old) {
+        if field.select(old) && settled(source, true) == Some(old) {
             SuffixEdit::Unchanged
         } else {
             SuffixEdit::Unconfirmed
@@ -654,30 +637,21 @@ fn replace_field_suffix(
         Some(current) if current == old || current == source => restore_caret(),
         _ => SuffixEdit::Unconfirmed,
     };
-    if source.length != length {
+    if !field.matches_text(source, suffix) {
+        crate::app::state::log("field: source mismatch");
         return SuffixEdit::Unchanged;
     }
-    if old.length == 0 {
-        if !field.matches_text(source, suffix) {
-            crate::app::state::log("field: source mismatch");
-            return SuffixEdit::Unchanged;
-        }
-        if !field.select(source) {
-            crate::app::state::log("field: selection refused");
-            return withdraw();
-        }
+    if !field.select(source) {
+        crate::app::state::log("field: selection refused");
+        return withdraw();
     }
-    let range = if old.length == 0 {
-        settled(old)
-    } else {
-        field.selection()
-    };
+    let range = settled(old, false);
     let selected = range == Some(source);
     if !selected || !field.selected_matches(source, suffix) {
         crate::app::state::log(&format!(
             "field: selection not confirmed range_matches={selected}"
         ));
-        return if old.length == 0 { withdraw() } else { restore() };
+        return withdraw();
     }
     if !writable {
         return if post_input.is_some_and(|post| post(source)) {
@@ -802,6 +776,7 @@ mod tests {
     struct Editor {
         value: RefCell<Vec<u16>>,
         caret: Cell<CFRange>,
+        selection_reads: Cell<usize>,
         published: RefCell<Option<(Vec<u16>, CFRange)>>,
         stale_once: Cell<Option<CFRange>>,
         publish_after: Cell<Option<std::time::Instant>>,
@@ -815,6 +790,7 @@ mod tests {
             Self {
                 value: RefCell::new(format!("{prefix}хвост").encode_utf16().collect()),
                 caret: Cell::new(CFRange::make(prefix.encode_utf16().count() as isize, 0)),
+                selection_reads: Cell::new(0),
                 published: RefCell::new(None),
                 stale_once: Cell::new(None),
                 publish_after: Cell::new(None),
@@ -858,6 +834,7 @@ mod tests {
         }
 
         fn selection(&self) -> Option<CFRange> {
+            self.selection_reads.set(self.selection_reads.get() + 1);
             if let Some(previous) = self.restoring.take() {
                 return Some(previous);
             }
@@ -916,6 +893,32 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_selection_is_not_the_original_caret() {
+        let editor = Editor::new(false);
+        let old = editor.caret.get();
+        editor.caret.set(CFRange::make(old.location - 3, 3));
+        let result = replace_field_suffix(&editor, "пуш", "push", Some(&mut |_| panic!("unexpected input")));
+        assert_eq!(result, SuffixEdit::Unchanged);
+    }
+
+    #[test]
+    fn stalled_composer_limits_polling_and_restores_caret() {
+        let editor = Editor::new(false);
+        let old = editor.caret.get();
+        editor.publish_after.set(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        ));
+        let result = replace_field_suffix(&editor, "пуш", "push", Some(&mut |_| panic!("unexpected input")));
+        assert_eq!(result, SuffixEdit::Unchanged);
+        assert_eq!(editor.caret.get(), old);
+        assert!(
+            editor.selection_reads.get() <= 11,
+            "{} reads",
+            editor.selection_reads.get()
+        );
+    }
+
+    #[test]
     fn composer_releases_space_when_delivery_is_cancelled() {
         let editor = Editor::new(false);
         editor.publish_after.set(Some(std::time::Instant::now()));
@@ -930,6 +933,11 @@ mod tests {
     }
 
     #[test]
+    fn protected_capture_is_not_a_transient_ax_failure() {
+        assert!(Focus::checked_capture(42, None, 42).is_err());
+    }
+
+    #[test]
     fn delayed_composer_keeps_space_after_punctuation() {
         let editor = Editor::new(false);
         *editor.value.borrow_mut() = "cjukfcty!".encode_utf16().collect();
@@ -937,17 +945,25 @@ mod tests {
         editor.publish_after.set(Some(
             std::time::Instant::now() + std::time::Duration::from_millis(34),
         ));
+        let (payload, consumed) =
+            crate::app::actions::field_payload("согласен!".into(), true, Some("com.nousresearch.hermes"));
         let result = replace_field_suffix(
             &editor,
             "cjukfcty!",
-            "согласен! ",
+            &payload,
             Some(&mut |_| {
-                editor.insert("согласен! ");
+                editor.insert(&payload);
                 true
             }),
         );
         assert_eq!(result, SuffixEdit::InputPosted);
-        assert_eq!(String::from_utf16_lossy(&editor.value.borrow()), "согласен! ");
+        assert_eq!(String::from_utf16_lossy(&editor.value.borrow()), "согласен!");
+        if !consumed {
+            editor.insert(" ");
+        }
+        assert_eq!(editor.caret.get(), CFRange::make(10, 0));
+        editor.insert("я");
+        assert_eq!(String::from_utf16_lossy(&editor.value.borrow()), "согласен! я");
     }
 
     #[test]

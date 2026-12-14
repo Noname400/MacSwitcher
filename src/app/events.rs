@@ -16,6 +16,44 @@ use std::ffi::c_void;
 
 const SECURE_INPUT_STATUS: &str = "Защищённый ввод macOS. Исправления временно приостановлены";
 
+pub(super) fn update_status_timer(slot: &mut Option<Retained<AnyObject>>, paused: bool) {
+    if paused {
+        if let Some(timer) = slot.take() {
+            unsafe {
+                let _: () = msg_send![&*timer, invalidate];
+            }
+        }
+    } else if slot.is_none() {
+        let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+            with_app(App::tick);
+        });
+        let timer = unsafe {
+            objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &block)
+        };
+        timer.setTolerance(0.1);
+        *slot = Some(unsafe { Retained::cast_unchecked(timer) });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pause_stops_only_the_status_timer() {
+    let mut timer = None;
+    update_status_timer(&mut timer, true);
+    assert!(timer.is_none());
+    update_status_timer(&mut timer, false);
+    let active = timer.clone().unwrap();
+    update_status_timer(&mut timer, false);
+    assert_eq!(
+        Retained::as_ptr(&active),
+        Retained::as_ptr(timer.as_ref().unwrap())
+    );
+    update_status_timer(&mut timer, true);
+    assert!(timer.is_none());
+    let valid: bool = unsafe { msg_send![&*active, isValid] };
+    assert!(!valid);
+}
+
 unsafe extern "C" fn tap_callback(
     proxy: CGEventTapProxy,
     type_: u32,
@@ -23,6 +61,84 @@ unsafe extern "C" fn tap_callback(
     _context: *mut c_void,
 ) -> CGEventRef {
     objc2::rc::autoreleasepool(|_| with_app(|state| state.handle(proxy, type_, event)).unwrap_or(event))
+}
+
+#[cfg(test)]
+#[test]
+fn permission_panel_never_prompts_while_paused_or_ready() {
+    assert!(access_action(true, false, false).is_none());
+    assert!(access_action(false, true, true).is_none());
+    assert_eq!(
+        access_action(false, false, false),
+        Some("Разрешить универсальный доступ…")
+    );
+    assert_eq!(
+        access_action(false, true, false),
+        Some("Запросить доступ к клавиатуре…")
+    );
+}
+
+fn access_action(paused: bool, trusted: bool, installed: bool) -> Option<&'static str> {
+    if paused {
+        None
+    } else if !trusted {
+        Some("Разрешить универсальный доступ…")
+    } else if !installed {
+        Some("Запросить доступ к клавиатуре…")
+    } else {
+        None
+    }
+}
+
+pub fn show_access() {
+    let trusted = unsafe { AXIsProcessTrusted() };
+    let Some((paused, installed)) = with_app(|state| (state.paused, !state.tap.is_null())) else {
+        return;
+    };
+    let action = access_action(paused, trusted, installed);
+    let status = if paused {
+        "Исправления приостановлены. Возобновите их в меню ↔."
+    } else if !trusted {
+        "Разрешите универсальный доступ, чтобы проверять текст у курсора и заменять слова."
+    } else if !installed {
+        "Универсальный доступ разрешён. Обработка клавиш пока не запущена."
+    } else {
+        "Универсальный доступ разрешён. Обработка клавиш включена."
+    };
+    let diagnostics = if crate::app::state::diagnostics_active() {
+        "Диагностика включена: технические статусы записываются в debug.log без текста и кодов клавиш."
+    } else {
+        "Запись диагностического журнала выключена."
+    };
+    // Do not hold the App borrow during the modal event loop.
+    ui::activate_ignoring_other_apps();
+    let alert = ui::new_alert();
+    ui::set_message(
+        &alert,
+        "Доступ и конфиденциальность",
+        &format!(
+            "{status}\n\nMacSwitcher обрабатывает ввод на этом Mac. Чтобы исправлять слова в других приложениях, он отслеживает клавиши и проверяет активное поле. При защищённом вводе macOS исправления останавливаются.\n\nДля длинных замен и терминала временно используется буфер обмена. Личный словарь и языковой баланс хранятся в настройках.\n\n{diagnostics}"
+        ),
+    );
+    if let Some(title) = action {
+        ui::add_button(&alert, title);
+        ui::add_button(&alert, "Не сейчас");
+        if ui::run_alert(&alert) == ui::ALERT_FIRST_BUTTON {
+            with_app(|state| {
+                if access_action(
+                    state.paused,
+                    unsafe { AXIsProcessTrusted() },
+                    !state.tap.is_null(),
+                ) == action
+                {
+                    state.request_access();
+                }
+            });
+        }
+    } else {
+        ui::add_button(&alert, "Готово");
+        ui::run_alert(&alert);
+    }
 }
 
 impl App {
@@ -76,23 +192,20 @@ impl App {
         log("tap: installed");
     }
 
-    pub fn request_access(&mut self, sender: Option<&AnyObject>) {
+    fn request_access(&mut self) {
         let prompt = unsafe { number_with_bool(true) };
         let dictionary = unsafe { dictionary_with_object(prompt, consts().trusted_prompt) };
         // SAFETY: the dictionary is a valid AX options dictionary.
         let trusted = unsafe { AXIsProcessTrustedWithOptions(dictionary) };
         // `prompt` is autoreleased (+0); only the dictionary is owned here.
         unsafe { CFRelease(dictionary as CFTypeRef) };
-        log(&format!(
-            "request_access trusted={trusted} sender={}",
-            sender.is_some()
-        ));
+        log(&format!("request_access trusted={trusted}"));
         if trusted {
             self.install_tap();
             if self.tap.is_null() && !self.paused {
                 unsafe { CGRequestListenEventAccess() };
             }
-        } else if sender.is_some() {
+        } else {
             open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
         }
     }
@@ -341,11 +454,6 @@ impl App {
             self.last_key = now;
         }
         if self.layouts.other_id().is_none() && !self.layouts.supports_current_language() {
-            log(&format!(
-                "key {code}: no alternative layout (src={:?} supports={})",
-                self.layouts.source_id(),
-                self.layouts.supports_current_language()
-            ));
             self.reset();
             return event;
         }
@@ -420,7 +528,10 @@ impl App {
         let original = self.layouts.character_for_key(code, flags, keyboard, false);
         let alternate = self.layouts.character_for_key(code, flags, keyboard, true);
         if self.word.starts_new_word() {
-            let next = Focus::capture(pid, bundle.as_deref(), own_pid());
+            let Ok(next) = Focus::checked_capture(pid, bundle.as_deref(), own_pid()) else {
+                self.reset();
+                return event;
+            };
             // Earlier words stay as context unless the focus visibly moved.
             // Apps without an accessibility tree (Electron) never report a
             // focus; clicks, shortcuts and app switches reset the state there.
@@ -477,9 +588,12 @@ impl App {
         if self.terminal_warning {
             add("Проверьте строку в терминале после прерванной замены", None, "");
         }
-        if self.tap.is_null() && !self.paused {
-            let _item = add("Разрешить доступ к клавиатуре…", Some("requestAccess:"), "");
-        }
+        let access = access_action(self.paused, unsafe { AXIsProcessTrusted() }, !self.tap.is_null());
+        add(
+            access.unwrap_or("Доступ и конфиденциальность…"),
+            Some("requestAccess:"),
+            "",
+        );
         if self.layouts.other_id().is_none() {
             let _item = add(
                 "Добавьте или выберите раскладки RU и EN",
@@ -566,9 +680,8 @@ impl App {
         self.swallow_key_up = -1;
         if !self.tap.is_null() {
             unsafe { CGEventTapEnable(self.tap, !self.paused) };
-        } else if !self.paused {
-            self.request_access(None);
         }
+        update_status_timer(&mut self.timer, self.paused);
         self.tick();
     }
 
@@ -585,11 +698,7 @@ impl App {
         self.cancel_terminal();
         self.restore_prefix_layout();
         self.restore_clipboard();
-        if let Some(timer) = self.timer.take() {
-            unsafe {
-                let _: () = msg_send![&*timer, invalidate];
-            }
-        }
+        update_status_timer(&mut self.timer, true);
         if !self.tap_source.is_null() {
             unsafe { CFRunLoopSourceInvalidate(self.tap_source) };
             cf_release(self.tap_source);

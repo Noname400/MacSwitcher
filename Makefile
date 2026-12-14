@@ -68,5 +68,12 @@ test:
 test-tmux:
 	python3 tests/TmuxTests.py
 
+.PHONY: release test-release
+release:
+	@python3 -B scripts/release.py $(DATA)
+
+test-release:
+	python3 -B tests/ReleaseTests.py
+
 clean:
 	rm -rf "$(BUILD)"

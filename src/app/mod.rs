@@ -48,12 +48,6 @@ pub fn probe() {
     println!("q->{:?} f->{:?}", map.get(&('q' as u16)), map.get(&('f' as u16)));
     println!("session flags={:#x}", unsafe { CGEventSourceFlagsState(0) });
     println!("hid flags={:#x}", unsafe { CGEventSourceFlagsState(1) });
-    println!("select_other={}", layouts.select_other());
-    println!(
-        "after: source={:?} other={:?}",
-        layouts.source_id(),
-        layouts.other_id()
-    );
 }
 
 fn walk(element: CFTypeRef, depth: usize, budget: &mut usize, out: &mut Vec<String>) {
@@ -73,18 +67,7 @@ fn walk(element: CFTypeRef, depth: usize, budget: &mut usize, out: &mut Vec<Stri
         .and_then(ax_range)
         .map(|range| format!("{}..{}", range.location, range.length))
         .unwrap_or_default();
-    let value_len = ax_attribute(element, consts().value)
-        .and_then(cf_owned)
-        .and_then(|object| object.downcast::<objc2_foundation::NSString>().ok())
-        .map(|value| value.length())
-        .unwrap_or(0);
-    out.push(format!(
-        "{}{} range={} value={}",
-        "  ".repeat(depth),
-        role,
-        range,
-        value_len
-    ));
+    out.push(format!("{}{} range={}", "  ".repeat(depth), role, range));
     let list = ax_attribute(element, consts().children);
     if let Some(list) = list {
         // SAFETY: the attribute is a CFArray of AX elements.
@@ -150,12 +133,7 @@ pub fn probe_ax() {
     let bundle = actions::bundle_id(app_ptr);
     println!("app pid={pid} bundle={bundle:?}");
     match focus::Focus::capture(pid, bundle.as_deref(), state::own_pid()) {
-        Some(focus) => {
-            println!("{}", focus.debug_dump());
-            let selected = focus.selected_phrase();
-            println!("selected={selected:?}");
-            println!("can_replace_test={}", focus.can_replace("test", true, false));
-        }
+        Some(focus) => println!("{}", focus.debug_dump()),
         None => println!("capture failed"),
     }
 }
@@ -343,16 +321,9 @@ pub fn run() -> i32 {
         }
     }
 
-    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
-        with_app(App::tick);
-    });
-    let timer =
-        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &block) };
     with_app(|state| {
-        state.timer = Some(unsafe { Retained::cast_unchecked(timer) });
-        if !state.paused {
-            state.request_access(None);
-        }
+        events::update_status_timer(&mut state.timer, state.paused);
+
         state.tick();
     });
 

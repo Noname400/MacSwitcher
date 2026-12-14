@@ -14,7 +14,9 @@ use macswitcher_core::terminal::{TerminalEdit, can_retype_glossary_word};
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting,
+};
 use objc2_foundation::NSArray;
 
 pub const EVENT_TAG: i64 = 0x004D_5357_5255_454E;
@@ -28,18 +30,84 @@ fn allow_key_retype(bundle: Option<&str>) -> bool {
     bundle != Some("com.nousresearch.hermes")
 }
 
-fn retype_target(bundle: Option<&str>, caret: bool, window_only: bool) -> bool {
-    match bundle {
-        Some("org.tabby") => caret || window_only,
-        Some("com.google.Chrome") => window_only,
-        _ => false,
+fn retype_target(bundle: Option<&str>, caret: bool, suffix_verified: bool) -> bool {
+    matches!(bundle, Some("org.tabby" | "com.google.Chrome")) && caret && suffix_verified
+}
+
+fn rollback_retype(
+    matched: bool,
+    previous: Option<&str>,
+    target: Option<&str>,
+    (active, other): (Option<&str>, Option<&str>),
+    pid: i32,
+    frontmost: i32,
+    secure: bool,
+) -> bool {
+    !matched
+        && !secure
+        && pid == frontmost
+        && previous.is_some()
+        && target.is_some()
+        && previous != target
+        && active == target
+        && other == previous
+}
+
+fn select_retype_source(
+    previous: Option<&str>,
+    refreshed: Option<&str>,
+    select: impl FnOnce() -> bool,
+) -> bool {
+    previous.is_some() && previous == refreshed && select()
+}
+
+fn prepare_retype(
+    layouts: &mut crate::app::layouts::Layouts,
+    pid: i32,
+    select: impl FnOnce(&mut crate::app::layouts::Layouts) -> bool,
+    revalidate: impl FnOnce() -> bool,
+) -> bool {
+    let previous = layouts.source_id();
+    layouts.refresh();
+    if previous != layouts.source_id() || secure_input() || frontmost_pid() != pid || !select(layouts) {
+        return false;
     }
+    let target = layouts.source_id();
+    let matched = revalidate();
+    if !matched && previous != target {
+        // A failed refresh leaves the cached source intact. Require a fresh
+        // read before undoing a switch, never a blind toggle after AX calls.
+        layouts.invalidate();
+        layouts.refresh();
+        if rollback_retype(
+            matched,
+            previous.as_deref(),
+            target.as_deref(),
+            (layouts.source_id().as_deref(), layouts.other_id().as_deref()),
+            pid,
+            frontmost_pid(),
+            secure_input(),
+        ) {
+            layouts.select_other();
+        }
+    }
+    matched
+}
+
+fn still_matches(original: &Focus, bundle: Option<&str>, suffix: &str, automatic: bool) -> bool {
+    let pid = original.pid();
+    !secure_input()
+        && frontmost_pid() == pid
+        && Focus::capture(pid, bundle, crate::app::state::own_pid())
+            .is_some_and(|fresh| original.matches(&fresh) && fresh.can_replace(suffix, automatic))
+        && !secure_input()
+        && frontmost_pid() == pid
 }
 
 // Hermes can drop trailing whitespace from a composed Unicode event.
 // Post the replacement at the tap, then pass the actual Space through.
 // Manual corrections and undo already carry their own exact suffix.
-fn field_payload(mut after: String, automatic: bool, bundle: Option<&str>) -> (String, bool) {
+pub(super) fn field_payload(mut after: String, automatic: bool, bundle: Option<&str>) -> (String, bool) {
     let consume_space = automatic && bundle != Some("com.nousresearch.hermes");
     if consume_space {
         after.push(' ');
@@ -162,7 +230,10 @@ impl TerminalJob {
     fn focus_unknown(&self) -> bool {
         frontmost_pid() == self.pid
             && !secure_input()
-            && Focus::capture(self.pid, self.bundle.as_deref(), crate::app::state::own_pid()).is_none()
+            && matches!(
+                Focus::checked_capture(self.pid, self.bundle.as_deref(), crate::app::state::own_pid()),
+                Ok(None)
+            )
     }
 
     fn focused(&self) -> bool {
@@ -206,18 +277,47 @@ impl TerminalJob {
     }
 }
 
+fn clipboard_snapshot(
+    items: Option<Retained<NSArray<NSPasteboardItem>>>,
+) -> Option<Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>>> {
+    // nil means retrieval failed, not that the clipboard was empty.
+    let items = items?;
+    let mut remaining = 8 * 1024 * 1024usize;
+    let mut snapshot = Vec::new();
+    let concealed = ns_str("org.nspasteboard.ConcealedType");
+    for old in items.iter() {
+        let types = old.types();
+        if types.is_empty() || types.iter().any(|kind| *kind == *concealed) {
+            return None;
+        }
+        let copy = NSPasteboardItem::new();
+        for kind in types.iter() {
+            let data = old.dataForType(&kind)?;
+            remaining = remaining.checked_sub(data.length())?;
+            if !copy.setData_forType(&data, &kind) {
+                return None;
+            }
+        }
+        snapshot.push(ProtocolObject::from_retained(copy));
+    }
+    Some(NSArray::from_retained_slice(&snapshot))
+}
+
 impl App {
     pub fn restore_clipboard(&mut self) {
-        let Some(saved) = self.saved_clipboard.take() else {
+        let Some(saved) = self.saved_clipboard.as_ref() else {
             return;
         };
         let pasteboard = NSPasteboard::generalPasteboard();
         if pasteboard.changeCount() == self.paste_generation {
-            pasteboard.clearContents();
-            if !saved.is_empty() && !pasteboard.writeObjects(&saved) {
+            self.paste_generation =
+                pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+            if !saved.is_empty() && !pasteboard.writeObjects(saved) {
                 crate::app::state::log("pasteboard: restoring saved items failed");
+                return;
             }
         }
+        self.saved_clipboard = None;
     }
 
     pub fn stage_clipboard(&mut self, after: &str) -> bool {
@@ -226,50 +326,33 @@ impl App {
         }
         let pasteboard = NSPasteboard::generalPasteboard();
         let generation = pasteboard.changeCount();
-        if self.saved_clipboard.is_none() || generation != self.paste_generation {
+        let reuse = self.saved_clipboard.is_some() && generation == self.paste_generation;
+        if !reuse {
             self.saved_clipboard = None;
-            let mut snapshot = Vec::new();
-            if let Some(items) = pasteboard.pasteboardItems() {
-                let concealed = ns_str("org.nspasteboard.ConcealedType");
-                for old in items.iter() {
-                    let types = old.types();
-                    if types.iter().any(|kind| *kind == *concealed) {
-                        return false;
-                    }
-                    let copy = NSPasteboardItem::new();
-                    for kind in types.iter() {
-                        let Some(data) = old.dataForType(&kind) else {
-                            return false;
-                        };
-                        if !copy.setData_forType(&data, &kind) {
-                            return false;
-                        }
-                    }
-                    snapshot.push(ProtocolObject::from_retained(copy));
-                }
-            }
-            self.saved_clipboard = Some(NSArray::from_retained_slice(&snapshot));
         }
-        if generation != pasteboard.changeCount() || secure_input() {
-            if generation != self.paste_generation {
+        // Prepare every representation before taking ownership of the clipboard.
+        let item = NSPasteboardItem::new();
+        let empty = objc2_foundation::NSData::new();
+        if !item.setString_forType(&ns_str(after), unsafe { NSPasteboardTypeString })
+            || !item.setData_forType(&empty, &ns_str("org.nspasteboard.TransientType"))
+            || !item.setData_forType(&empty, &ns_str("org.nspasteboard.AutoGeneratedType"))
+        {
+            return false;
+        }
+        let staged = NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)]);
+        if !reuse {
+            self.saved_clipboard = clipboard_snapshot(pasteboard.pasteboardItems());
+        }
+        if self.saved_clipboard.is_none() || generation != pasteboard.changeCount() || secure_input() {
+            if !reuse {
                 self.saved_clipboard = None;
             }
             return false;
         }
-        pasteboard.clearContents();
-        let mut written = pasteboard.setString_forType(&ns_str(after), unsafe { NSPasteboardTypeString });
-        if written {
-            // nspasteboard.org markers: clipboard managers must not keep the
-            // temporary text in their history.
-            let empty = objc2_foundation::NSData::new();
-            for marker in [
-                "org.nspasteboard.TransientType",
-                "org.nspasteboard.AutoGeneratedType",
-            ] {
-                written &= pasteboard.setData_forType(Some(&empty), &ns_str(marker));
-            }
-        }
-        self.paste_generation = pasteboard.changeCount();
+        // Keep our own generation, never adopt a concurrent user's copy.
+        self.paste_generation =
+            pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+        let written = pasteboard.writeObjects(&staged) && pasteboard.changeCount() == self.paste_generation;
         if !written {
             self.restore_clipboard();
         }
@@ -565,11 +648,7 @@ impl App {
         if (expected.is_some() || target.is_some())
             && (expected != self.layouts.source_id() || target != self.layouts.other_id())
         {
-            crate::app::state::log(&format!(
-                "rewrite: layout changed expected={expected:?} target={target:?} src={:?} other={:?}",
-                self.layouts.source_id(),
-                self.layouts.other_id()
-            ));
+            crate::app::state::log("rewrite: layout changed");
             return false;
         }
         let pid = unsafe { msg_send![app_ptr, processIdentifier] };
@@ -578,21 +657,20 @@ impl App {
         if self.word.trailing_space() {
             before.push(' ' as u16);
         }
-        let terminal = is_terminal(bundle.as_deref());
-        let now = Focus::capture(pid, bundle.as_deref(), crate::app::state::own_pid());
+        let Ok(now) = Focus::checked_capture(pid, bundle.as_deref(), crate::app::state::own_pid()) else {
+            self.reset();
+            return false;
+        };
         if let (Some(stored), Some(captured)) = (&self.focus, &now)
             && !stored.matches(captured)
         {
-            crate::app::state::log(&format!(
-                "rewrite: focus changed (stored={} captured={})",
-                self.focus.is_some(),
-                captured.element_ptr()
-            ));
+            crate::app::state::log("rewrite: focus changed");
             return false;
         }
+        let source = text_string(&before);
         let verified = now
             .as_ref()
-            .is_some_and(|now| now.can_replace(&text_string(&before), automatic, terminal));
+            .is_some_and(|focus| focus.can_replace(&source, automatic));
         if !allow_key_retype(bundle.as_deref()) {
             let Some(focus) = now
                 .as_ref()
@@ -618,22 +696,7 @@ impl App {
             }
         }
         if !verified {
-            if now.as_ref().is_some_and(|now| now.exposes_text()) {
-                crate::app::state::log(&format!(
-                    "rewrite: can_replace false automatic={automatic} terminal={terminal}"
-                ));
-                return false;
-            }
-            // The app does not expose its text field (Qt/Electron containers,
-            // Tabby) or the AX focus was not available at all. The typed keys
-            // are known, so replace them by simulation.
-            crate::app::state::log("rewrite: no AX text, using key emulation");
-            let desired = if undo {
-                self.word.text(false)
-            } else {
-                self.word.text(true)
-            };
-            return self.rewrite_blind(proxy, &before, desired, self.word.trailing_space());
+            return false;
         }
         let mut events: Vec<CGEventRef> = Vec::new();
         for _ in 0..before.len() {
@@ -658,17 +721,16 @@ impl App {
             release_events(events);
             return false;
         }
-        if secure_input() || frontmost_pid() != pid {
+        if !prepare_retype(
+            &mut self.layouts,
+            pid,
+            |layouts| layouts.select_other(),
+            || {
+                now.as_ref()
+                    .is_some_and(|focus| still_matches(focus, bundle.as_deref(), &source, automatic))
+            },
+        ) {
             release_events(events);
-            crate::app::state::log(&format!(
-                "rewrite: frontmost/secure block front={pid} secure={}",
-                secure_input()
-            ));
-            return false;
-        }
-        if !self.layouts.select_other() {
-            release_events(events);
-            crate::app::state::log("rewrite: select_other failed");
             return false;
         }
         for event in &events {
@@ -695,48 +757,6 @@ impl App {
         self.word.flip();
     }
 
-    fn rewrite_blind(
-        &mut self,
-        proxy: CGEventTapProxy,
-        before: &[u16],
-        desired: Text,
-        trailing_space: bool,
-    ) -> bool {
-        let pid = self.pid;
-        let mut events: Vec<CGEventRef> = Vec::new();
-        for _ in 0..before.len() {
-            if !add_key_pair(&mut events, KVK_DELETE, 0, 0, self.keyboard) {
-                release_events(events);
-                return false;
-            }
-        }
-        for &c in &desired {
-            let key = self.layouts.key_for_character(c, self.keyboard);
-            if key.original == 0 || !add_key_pair(&mut events, key.code, key.flags, c, self.keyboard) {
-                release_events(events);
-                return false;
-            }
-        }
-        if trailing_space && !add_key_pair(&mut events, KVK_SPACE, 0, ' ' as u16, self.keyboard) {
-            release_events(events);
-            return false;
-        }
-        if secure_input() || frontmost_pid() != pid || !self.layouts.select_other() {
-            release_events(events);
-            return false;
-        }
-        for event in &events {
-            unsafe { CGEventTapPostEvent(proxy, *event) };
-        }
-        release_events(events);
-        let mut replacement = desired;
-        if trailing_space {
-            replacement.push(' ' as u16);
-        }
-        self.finish_word_flip(before, replacement);
-        true
-    }
-
     pub fn rewrite_line(
         &mut self,
         proxy: CGEventTapProxy,
@@ -761,7 +781,10 @@ impl App {
             }
         }
         let pid = unsafe { msg_send![app_ptr, processIdentifier] };
-        let now = Focus::capture(pid, bundle.as_deref(), crate::app::state::own_pid());
+        let Ok(now) = Focus::checked_capture(pid, bundle.as_deref(), crate::app::state::own_pid()) else {
+            self.reset();
+            return (false, true);
+        };
         if let (Some(stored), Some(captured)) = (&self.focus, &now)
             && !stored.matches(captured)
             && !(stored.window_only() && stored.same_window_proxy(captured) && captured.exposes_text())
@@ -782,12 +805,7 @@ impl App {
             crate::app::state::log("rewrite_line: no edits");
             return (false, reserved);
         }
-        crate::app::state::log(&format!(
-            "rewrite_line edits={} first={}..{}",
-            edits.len(),
-            edits[0].start,
-            edits[0].start + edits[0].from.len()
-        ));
+
         for edit in &edits {
             if edit.start + edit.from.len() > line.len()
                 || line[edit.start..edit.start + edit.from.len()] != edit.from[..]
@@ -806,11 +824,13 @@ impl App {
                 check_start -= 1;
             }
         }
-        let verified = frontmost_pid() == pid
-            && !secure_input()
-            && now
-                .as_ref()
-                .is_some_and(|now| now.can_replace(&text_string(&line[check_start..]), automatic, terminal));
+        if frontmost_pid() != pid || secure_input() || now.is_none() {
+            return (false, reserved);
+        }
+        let check = text_string(&line[check_start..]);
+        let verified = now
+            .as_ref()
+            .is_some_and(|focus| focus.can_replace(&check, automatic));
         let include_space = automatic;
         // Only the complete last word captured here, with the same target at
         // word start, delimiter and dispatch. Never retype a phrase blindly.
@@ -821,13 +841,10 @@ impl App {
             && can_retype_glossary_word(&line, &self.word.text(false), &edits)
             && now.as_ref().is_some_and(|current| {
                 self.focus.as_ref().is_some_and(|stored| stored.matches(current))
-                    && retype_target(bundle.as_deref(), current.has_caret(), current.window_only())
+                    && retype_target(bundle.as_deref(), current.has_caret(), verified)
             });
-        if !verified && !retype_word && (has_literal || now.as_ref().is_some_and(Focus::exposes_text)) {
-            crate::app::state::log("rewrite_line: suffix not verified");
-            return (false, reserved);
-        }
-        if now.is_none() && matches!(bundle.as_deref(), Some("org.tabby" | "com.google.Chrome")) {
+        // Only the asynchronous terminal path can verify the source later.
+        if !verified && !terminal {
             return (false, reserved);
         }
         let (inserted, consume_space) = field_payload(after, automatic, bundle.as_deref());
@@ -898,7 +915,7 @@ impl App {
             let mixed = edits
                 .iter()
                 .any(|edit| edit.to.first().is_some_and(|&c| russian(c) != target_ru));
-            if terminal && (has_literal || mixed) && !retype_word {
+            if terminal && (!verified || has_literal || mixed) && !retype_word {
                 let Some(fresh) = now else {
                     return (false, reserved);
                 };
@@ -954,22 +971,25 @@ impl App {
                     release_events(events);
                     return (false, reserved);
                 }
-                let focus_unchanged = !secure_input()
-                    && frontmost_pid() == pid
-                    && now.as_ref().is_none_or(|focus| {
-                        Focus::capture(pid, bundle.as_deref(), crate::app::state::own_pid()).is_some_and(
-                            |fresh| {
-                                focus.matches(&fresh)
-                                    && (!retype_word || fresh.window_only() || fresh.has_caret())
-                            },
-                        )
-                    });
-                let source_ready = focus_unchanged
-                    && edits
-                        .last()
-                        .and_then(|edit| edit.to.first())
-                        .is_some_and(|&c| self.layouts.select_for_character(c));
-                if !source_ready || secure_input() || frontmost_pid() != pid {
+                if !prepare_retype(
+                    &mut self.layouts,
+                    pid,
+                    |layouts| {
+                        // A user switch to the desired language is not ours to roll back.
+                        let previous = layouts.source_id();
+                        layouts.refresh();
+                        select_retype_source(previous.as_deref(), layouts.source_id().as_deref(), || {
+                            edits
+                                .last()
+                                .and_then(|edit| edit.to.first())
+                                .is_some_and(|&c| layouts.select_for_character_from_cache(c))
+                        })
+                    },
+                    || {
+                        now.as_ref()
+                            .is_some_and(|focus| still_matches(focus, bundle.as_deref(), &check, automatic))
+                    },
+                ) {
                     crate::app::state::log("rewrite_line: delivery cancelled");
                     release_events(events);
                     return (false, reserved);
@@ -1244,6 +1264,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn line_retype_rejects_external_switch_to_target_before_selection() {
+        let previous = Some("ABC");
+        let refreshed = Some("Russian-PC");
+        // The requested language is already active, so selection would succeed
+        // without switching and a failed focus check would undo the user's choice.
+        assert!(!select_retype_source(previous, refreshed, || true));
+        assert!(select_retype_source(previous, previous, || true));
+    }
+
+    #[test]
+    fn cancelled_retype_restores_only_its_own_layout_switch() {
+        let previous = Some("ABC");
+        let target = Some("Russian-PC");
+        let restore = |matched, active, other, pid, secure| {
+            rollback_retype(matched, previous, target, (active, other), 42, pid, secure)
+        };
+        assert!(restore(false, target, previous, 42, false));
+        assert!(!restore(true, target, previous, 42, false));
+        assert!(!restore(false, Some("Russian"), previous, 42, false));
+        assert!(!restore(false, previous, target, 42, false));
+        assert!(!restore(false, None, previous, 42, false));
+        assert!(!restore(false, target, Some("US"), 42, false));
+        assert!(!restore(false, target, previous, 43, false));
+        assert!(!restore(false, target, previous, 42, true));
+        assert!(!rollback_retype(
+            false,
+            previous,
+            previous,
+            (previous, previous),
+            42,
+            42,
+            false
+        ));
+    }
+
+    #[test]
+    fn private_pasteboard_round_trip_preserves_ownership() {
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        let kind = unsafe { NSPasteboardTypeString };
+        assert!(board.setString_forType(&ns_str("original"), kind));
+        let saved = clipboard_snapshot(board.pasteboardItems()).unwrap();
+        let generation = board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+        let item = NSPasteboardItem::new();
+        assert!(item.setString_forType(&ns_str("temporary"), kind));
+        let staged = NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)]);
+        assert!(board.writeObjects(&staged));
+        assert_eq!(generation, board.changeCount());
+        board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+        assert!(board.writeObjects(&saved));
+        assert_eq!(board.stringForType(kind).unwrap().to_string(), "original");
+        board.clearContents();
+    }
+
+    #[test]
+    fn clipboard_snapshot_distinguishes_failure_from_empty() {
+        assert!(clipboard_snapshot(None).is_none());
+        assert!(clipboard_snapshot(Some(NSArray::new())).unwrap().is_empty());
+        let entry = NSPasteboardItem::new();
+        assert!(entry.setString_forType(&ns_str("fixture"), unsafe { NSPasteboardTypeString }));
+        let items = NSArray::from_retained_slice(std::slice::from_ref(&entry));
+        assert_eq!(clipboard_snapshot(Some(items.clone())).unwrap().len(), 1);
+        assert!(entry.setString_forType(&ns_str(""), &ns_str("org.nspasteboard.ConcealedType")));
+        assert!(clipboard_snapshot(Some(items)).is_none());
+    }
+
+    #[test]
     fn composer_keeps_physical_space_out_of_the_replacement() {
         let host = Some("com.nousresearch.hermes");
         for word in ["согласен", "согласен!", "пусть", "два слова"] {
@@ -1272,13 +1358,12 @@ mod tests {
     }
 
     #[test]
-    fn narrow_word_fallback_only_for_supported_hosts() {
-        assert!(retype_target(Some("org.tabby"), false, true));
-        assert!(retype_target(Some("org.tabby"), true, false));
-        assert!(retype_target(Some("com.google.Chrome"), false, true));
-        assert!(!retype_target(Some("org.tabby"), false, false));
-        assert!(!retype_target(Some("com.apple.Terminal"), false, true));
-        assert!(!retype_target(None, false, true));
+    fn a_window_or_caret_alone_never_authorizes_deletion() {
+        assert!(!retype_target(Some("org.tabby"), false, true));
+        assert!(!retype_target(Some("org.tabby"), true, false));
+        assert!(!retype_target(Some("com.google.Chrome"), false, true));
+        assert!(retype_target(Some("org.tabby"), true, true));
+        assert!(!retype_target(None, true, true));
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]

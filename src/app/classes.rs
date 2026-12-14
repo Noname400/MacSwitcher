@@ -40,9 +40,8 @@ define_class!(
         }
 
         #[unsafe(method(requestAccess:))]
-        fn request_access(&self, sender: *mut AnyObject) {
-            let sender = unsafe { sender.as_ref() };
-            with_app(|state| state.request_access(sender));
+        fn request_access(&self, _sender: &AnyObject) {
+            events::show_access();
         }
 
         #[unsafe(method(openKeyboard:))]

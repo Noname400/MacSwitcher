@@ -218,6 +218,10 @@ impl Layouts {
 
     pub fn select_for_character(&mut self, c: u16) -> bool {
         self.refresh();
+        self.select_for_character_from_cache(c)
+    }
+
+    pub(super) fn select_for_character_from_cache(&mut self, c: u16) -> bool {
         let wanted = if (0x410..=0x44f).contains(&c) || c == 0x451 || c == 0x401 {
             "ru"
         } else {

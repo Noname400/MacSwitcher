@@ -167,15 +167,12 @@ pub fn glossary_selection_changed() {
 
 pub fn glossary_edit(previous: Option<Text>) {
     let alert = ui::new_alert();
-    ui::set_message(
-        &alert,
-        if previous.is_some() {
-            "Изменить замену"
-        } else {
-            "Добавить замену"
-        },
-        "",
-    );
+    let title = if previous.is_some() {
+        "Изменить замену"
+    } else {
+        "Добавить замену"
+    };
+    ui::set_message(&alert, title, "");
     let form = ui::plain_view(ui::rect(0.0, 0.0, 410.0, 122.0));
     let from = ui::text_field(ui::rect(0.0, 75.0, 410.0, 25.0));
     let to = ui::text_field(ui::rect(0.0, 15.0, 410.0, 25.0));
@@ -200,7 +197,7 @@ pub fn glossary_edit(previous: Option<Text>) {
         let _: () = msg_send![&*alert, setAccessoryView: &*form];
     }
     ui::add_button(&alert, "Сохранить");
-    ui::add_button(&alert, "Отмена");
+    add_cancel_button(&alert);
     let window: *mut AnyObject = unsafe { msg_send![&*alert, window] };
     unsafe {
         let _: () = msg_send![window, setInitialFirstResponder: &*from];
@@ -210,18 +207,16 @@ pub fn glossary_edit(previous: Option<Text>) {
         let key = glossary_key(&text_from_str(&ui::string_value(&from)));
         let target_value = ui::string_value(&to);
         let target = text_from_str(target_value.trim());
-        if key.is_empty() {
-            ui::set_message(
-                &alert,
-                "Добавить замену",
-                "Введите до 256 символов. Подойдут слова с русскими или английскими буквами, цифрами, пробелами и дефисами.",
-            );
+        let (field, error) = if key.is_empty() {
+            (
+                &from,
+                "Введите исходное слово или фразу до 256 символов. Допустимы русские и английские буквы, цифры, пробелы и дефисы.",
+            )
         } else if !valid_glossary_target(&target) {
-            ui::set_message(
-                &alert,
-                "Добавить замену",
+            (
+                &to,
                 "Введите замену одной строкой до 256 символов. Можно использовать буквы, пробелы, цифры и знаки.",
-            );
+            )
         } else {
             let saved = with_app(|state| {
                 if state.glossary.contains_key(&key)
@@ -240,21 +235,70 @@ pub fn glossary_edit(previous: Option<Text>) {
                 glossary_reload(Some(&key));
                 return;
             }
-            ui::set_message(
-                &alert,
-                "Добавить замену",
-                "Эта фраза уже есть в словаре. Выберите её в списке и нажмите «Изменить».",
-            );
+            (
+                &from,
+                "Эта фраза уже есть в словаре. Введите другую фразу или измените существующую запись в списке.",
+            )
+        };
+        ui::set_message(&alert, title, error);
+        unsafe {
+            let _: () = msg_send![window, setInitialFirstResponder: &**field];
+            let _: bool = msg_send![window, makeFirstResponder: &**field];
+            for input in [&from, &to] {
+                let help = if std::ptr::eq(input, field) { error } else { "" };
+                let _: () = msg_send![&**input, setAccessibilityHelp: &*ns_str(help)];
+            }
         }
     }
 }
 
+fn add_cancel_button(alert: &AnyObject) {
+    let cancel = ui::add_button(alert, "Отмена");
+    unsafe {
+        let _: () = msg_send![&*cancel, setKeyEquivalent: &*ns_str("\x1b")];
+        let _: () = msg_send![&*cancel, setKeyEquivalentModifierMask: 0usize];
+    }
+}
+
+fn remove_confirmed(entries: &mut Glossary, key: &[u16], value: &[u16], response: isize) -> bool {
+    if response != ui::ALERT_SECOND_BUTTON || entries.get(key).map(Vec::as_slice) != Some(value) {
+        return false;
+    }
+    entries.remove(key).is_some()
+}
+
 pub fn glossary_remove() {
+    let Some((key, value)) = with_app(|state| {
+        let key = state.glossary_selected()?;
+        let value = state.glossary.get(&key)?.clone();
+        Some((key, value))
+    })
+    .flatten() else {
+        return;
+    };
+
+    // The modal loop can re-enter AppKit delegates; don't hold App across it.
+    let alert = ui::new_alert();
+    ui::set_message(
+        &alert,
+        "Удалить замену из личного словаря?",
+        &format!(
+            "«{}» → «{}»\nУдаление нельзя отменить.",
+            String::from_utf16_lossy(&key),
+            String::from_utf16_lossy(&value)
+        ),
+    );
+    add_cancel_button(&alert);
+    let delete = ui::add_button(&alert, "Удалить");
+    unsafe {
+        let _: () = msg_send![&*delete, setHasDestructiveAction: true];
+        let _: () = msg_send![&*delete, setKeyEquivalent: &*ns_str("")];
+    }
+    let response = ui::run_alert(&alert);
     let removed = with_app(|state| {
-        let Some(key) = state.glossary_selected() else {
+        if !remove_confirmed(&mut state.glossary, &key, &value, response) {
             return false;
-        };
-        state.glossary.remove(&key);
+        }
         state.glossary_save();
         true
     });
@@ -266,6 +310,29 @@ pub fn glossary_remove() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_requires_explicit_confirmation_of_the_unchanged_entry() {
+        let key = text_from_str("комит");
+        let value = text_from_str("commit");
+        let other = text_from_str("коммит");
+        let mut entries = Glossary::from([(key.clone(), value.clone()), (other.clone(), value.clone())]);
+        let original = entries.clone();
+        for response in [ui::ALERT_FIRST_BUTTON, -1001, 0] {
+            assert!(!remove_confirmed(&mut entries, &key, &value, response));
+            assert_eq!(entries, original);
+        }
+        let delete = ui::ALERT_SECOND_BUTTON;
+        assert!(!remove_confirmed(
+            &mut entries,
+            &key,
+            &text_from_str("old"),
+            delete
+        ));
+        assert_eq!(entries, original);
+        assert!(remove_confirmed(&mut entries, &key, &value, delete));
+        assert_eq!(entries, Glossary::from([(other, value)]));
+    }
 
     #[test]
     fn source_cells_distinguish_entries_with_the_same_replacement() {

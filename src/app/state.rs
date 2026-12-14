@@ -132,7 +132,29 @@ pub fn install(state: App) {
     APP.with(|slot| assert!(slot.set(RefCell::new(state)).is_ok()));
 }
 
+#[cfg(test)]
+#[test]
+fn diagnostics_require_explicit_opt_in() {
+    for value in [None, Some("0"), Some("false"), Some("")] {
+        assert!(!diagnostics_enabled(value));
+    }
+    assert!(diagnostics_enabled(Some("1")));
+}
+
+fn diagnostics_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+pub fn diagnostics_active() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| diagnostics_enabled(std::env::var("MACSWITCHER_DEBUG").ok().as_deref()));
+    *ENABLED
+}
+
 pub fn log(message: &str) {
+    if !diagnostics_active() {
+        return;
+    }
     // Never wait for filesystem I/O or an unbounded backlog inside the tap.
     static LOG: std::sync::OnceLock<std::sync::mpsc::SyncSender<String>> = std::sync::OnceLock::new();
     let sender = LOG.get_or_init(|| {
