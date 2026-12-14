@@ -226,7 +226,12 @@ pub fn run() -> i32 {
         }
     };
     let glossary = load_glossary();
+    let language = macswitcher_core::candidates::LanguageProfile::restore(
+        defaults.integerForKey(&ns_str("languageBalance")),
+    );
     let state = App {
+        saved_balance: language.balance(),
+        language,
         layouts: Default::default(),
         shortcuts: Default::default(),
         personal_words: macswitcher_core::phrase::glossary_words(&glossary),

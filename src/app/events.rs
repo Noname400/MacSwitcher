@@ -98,6 +98,12 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        let balance = self.language.balance();
+        if balance != self.saved_balance {
+            let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+            defaults.setInteger_forKey(balance, &ns_str("languageBalance"));
+            self.saved_balance = balance;
+        }
         if self.tap.is_null() && !self.paused {
             self.install_tap();
         } else if !self.tap.is_null() && !self.paused && !unsafe { CGEventTapIsEnabled(self.tap) } {
@@ -375,6 +381,15 @@ impl App {
                 && !self.word.flipped();
             let phrase = eligible && self.rewrite_line(proxy, app_ptr, true, false).0;
             if !phrase {
+                if eligible
+                    && self.spelling_enabled
+                    && !manual_by_default(bundle.as_deref())
+                    && self.focus.as_ref().is_some_and(Focus::exposes_text)
+                    && !secure_input()
+                    && frontmost_pid() == pid
+                {
+                    self.language.observe(&self.recent, &self.words, &self.tools);
+                }
                 self.append_recent(b' ' as u16);
                 self.word.space();
             }
@@ -509,6 +524,7 @@ impl App {
             0
         };
         ui::set_state(&spelling, checked);
+        let _item = add("Сбросить языковой баланс", Some("resetLanguage:"), "");
         let _item = add(
             if self.paused {
                 "Возобновить"
@@ -526,6 +542,13 @@ impl App {
         }
         ui::add_menu_item(menu, &ui::separator());
         let _item = add("Завершить MacSwitcher", Some("quit:"), "");
+    }
+
+    pub fn reset_language(&mut self) {
+        self.language = Default::default();
+        self.saved_balance = 0;
+        objc2_foundation::NSUserDefaults::standardUserDefaults()
+            .removeObjectForKey(&ns_str("languageBalance"));
     }
 
     pub fn toggle_spelling(&mut self) {

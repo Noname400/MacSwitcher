@@ -95,6 +95,22 @@ fn prose_letter(c: u16) -> bool {
 
 pub fn punctuation(line: &[u16]) -> Vec<Edit<'_>> {
     let mut edits = Vec::new();
+    if line.windows(2).any(|pair| pair == [SPACE, SPACE]) {
+        for pair in tokens(line, false).windows(2) {
+            let (left, right) = (&pair[0], &pair[1]);
+            if right.start == left.end() + 2
+                && all(&left.folded, russian)
+                && all(&right.folded, russian)
+                && space_between(line, left, right)
+            {
+                edits.push(Edit::literal(
+                    left.end(),
+                    &line[left.end()..right.start],
+                    vec![SPACE],
+                ));
+            }
+        }
+    }
     let mut code = false;
     for (index, &mark) in line.iter().enumerate() {
         if mark == u16::from(b'`') {
@@ -155,6 +171,7 @@ pub fn punctuation(line: &[u16]) -> Vec<Edit<'_>> {
             ));
         }
     }
+    edits.sort_by_key(|edit| edit.start);
     edits
 }
 
@@ -176,6 +193,7 @@ fn short_predicate(word: &[u16]) -> bool {
 pub fn clause_commas<'a>(line: &'a [u16], lemma: &dyn Fn(&[u16]) -> Option<Text>) -> Vec<Edit<'a>> {
     if !line.windows(3).any(|s| equals(s, "что") || equals(s, "как"))
         && !line.windows(4).any(|s| equals(s, "и вс"))
+        && !line.windows(3).any(|s| equals(s, " а "))
     {
         return Vec::new();
     }
@@ -197,6 +215,15 @@ pub fn clause_commas<'a>(line: &'a [u16], lemma: &dyn Fn(&[u16]) -> Option<Text>
         let [verb, how, predicate] = window else {
             continue;
         };
+        if equals(how.raw, "а")
+            && equals(predicate.raw, "через")
+            && verb.raw.len() >= 3
+            && all(&verb.folded, russian)
+            && space_between(line, verb, how)
+            && space_between(line, how, predicate)
+        {
+            comma_after(verb, how);
+        }
         if (equals(&verb.folded, "посмотри") || equals(&verb.folded, "посмотрите"))
             && !verb.has_internal_capitals()
             && equals(how.raw, "как")

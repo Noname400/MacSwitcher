@@ -235,6 +235,38 @@ mod tests {
             map.insert(en, ru);
             map.insert(ru, en);
         }
+        // Exercise completion without a prior layout edit masking the decoded fallback.
+        assert!(form(&t("directories")));
+        let lemma = |w: &[u16]| morphology.lemma(w);
+        let guess = |w: &[u16]| spelling_suggestion(w, &data.words, &lemma);
+        let decoded_keys: Text = t("directories").into_iter().map(|c| map[&c]).collect();
+        for last in [t("directories"), decoded_keys] {
+            let line = [t("please check these "), last].concat();
+            let mut plan = plan_input(
+                &line,
+                vec![],
+                &Default::default(),
+                &data.typos,
+                InputStyle::Prose {
+                    preceding: &[],
+                    guess: &guess,
+                    lemma: &lemma,
+                },
+                true,
+            );
+            macswitcher_core::candidates::Candidates {
+                map: &map,
+                words: &data.words,
+                tools: &data.tools,
+                personal: &Default::default(),
+                known_form: &form,
+            }
+            .complete(&line, &mut plan, &guess);
+            assert_eq!(
+                String::from_utf16_lossy(&apply_changes(&line, &plan.terms.edits)),
+                String::from_utf16_lossy(&line)
+            );
+        }
         let wrong: Text = t("repositories").into_iter().map(|c| map[&c]).collect();
         let convert = |line: &[u16]| {
             layout_changes_with_forms(
@@ -283,6 +315,8 @@ mod tests {
             ("prose", "я дулал что он написал hello,wrold", true),
             ("long prose", long.trim_end(), true),
             ("spelling", "коректировку нужно провреить exmple", true),
+            ("alternate", "сегодня нужно снова ghjdhtbnm", true),
+            ("two edits", "сегодня нужно снова byajvhfbwz", true),
             ("terminal", "начинаем проверку пуш", false),
         ] {
             let input: Text = sample.encode_utf16().take(256).collect();
@@ -310,7 +344,23 @@ mod tests {
                     } else {
                         InputStyle::Literal
                     };
-                    let plan = plan_input(&input, layout, &glossary, &data.typos, style, true);
+                    let mut plan = plan_input(&input, layout, &glossary, &data.typos, style, true);
+                    if prose {
+                        macswitcher_core::candidates::Candidates {
+                            map: &map,
+                            words: &data.words,
+                            tools: &data.tools,
+                            personal: &personal,
+                            known_form: &|w| morphology.known_form(w, &data.words),
+                        }
+                        .complete(&input, &mut plan, &guess);
+                        if label == "alternate" {
+                            assert_eq!(plan.terms.edits.last().unwrap().to, t("проверить"));
+                        }
+                        if label == "two edits" {
+                            assert_eq!(plan.terms.edits.last().unwrap().to, t("информация"));
+                        }
+                    }
                     black_box(combine_changes(plan.layout, &plan.terms));
                 });
                 timings.push(start.elapsed());

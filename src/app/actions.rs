@@ -500,7 +500,23 @@ impl App {
         } else {
             InputStyle::Literal
         };
-        plan_input(part, changes, &self.glossary, &self.typos, style, typing).in_recent_text(bounds)
+        let mut plan =
+            plan_input(part, changes, &self.glossary, &self.typos, style, typing).in_recent_text(bounds);
+        if prose
+            && self.spelling_enabled
+            && part.iter().any(|&c| c > b' ' as u16)
+            && let Some(map) = self.layouts.active_map()
+        {
+            macswitcher_core::candidates::Candidates {
+                map,
+                words: &self.words,
+                tools: &self.tools,
+                personal: &self.personal_words,
+                known_form: &|word| self.morphology.known_form(word, &self.words),
+            }
+            .complete_with_profile(line, &mut plan, &guess, &self.language);
+        }
+        plan
     }
 
     pub fn append_recent(&mut self, c: u16) {

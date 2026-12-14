@@ -97,6 +97,7 @@ pub fn spelling_suggestion(word: &[u16], words: &Dictionary, lemma: &dyn Fn(&[u1
     if !(4..=24).contains(&candidate.len())
         || (!latin && !all(&candidate, russian))
         || word[1..] != candidate[1..]
+        || crate::candidates::expressive(&candidate)
         || known(&candidate)
     {
         return Text::new();

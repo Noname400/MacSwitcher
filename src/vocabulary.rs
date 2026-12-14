@@ -26,6 +26,15 @@ pub fn contains_russian(word: &[u16]) -> bool {
 /// Position of a word in its frequency list, starting at 1. The bundled
 /// lists are sorted by use, so the rank is the weight of a reading.
 static RANKS: OnceLock<HashMap<Text, u32>> = OnceLock::new();
+type PrefixIndex = HashMap<[u16; 2], Vec<&'static [u16]>>;
+static PREFIXES: OnceLock<PrefixIndex> = OnceLock::new();
+
+pub(crate) fn same_prefix(word: &[u16]) -> &'static [&'static [u16]] {
+    PREFIXES
+        .get()
+        .and_then(|index| index.get(&[word[0], word[1]]))
+        .map_or(&[], Vec::as_slice)
+}
 
 /// Technical terms are rare in the subtitle corpora behind the lists but
 /// common for the people who type them.
@@ -91,7 +100,29 @@ impl WordLists {
         if data.typos.is_empty() {
             return Err("typos.tsv is empty".into());
         }
-        let _ = RANKS.set(ranks);
+        // Let the layout solver recognize a mistyped verb before spelling runs.
+        // Keep real infinitives and explicit corrections intact.
+        let ending: Text = "ется".encode_utf16().collect();
+        for word in &data.words {
+            if word.len() < 7 || !word.ends_with(&ending) || !contains_russian(word) {
+                continue;
+            }
+            let mut typo = word.clone();
+            typo.insert(word.len() - 2, 'ь' as u16);
+            if !data.words.contains(&typo) && !contains_russian(&typo) {
+                data.typos.entry(typo).or_insert_with(|| word.clone());
+            }
+        }
+        let ranks = RANKS.get_or_init(|| ranks);
+        PREFIXES.get_or_init(|| {
+            let mut index = PrefixIndex::new();
+            for word in ranks.keys() {
+                if (7..=22).contains(&word.len()) && (all(word, russian) || all(word, crate::text::english)) {
+                    index.entry([word[0], word[1]]).or_default().push(word);
+                }
+            }
+            index
+        });
         Ok(data)
     }
 }

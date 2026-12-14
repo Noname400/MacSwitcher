@@ -71,6 +71,11 @@ define_class!(
             windows::open_glossary(self);
         }
 
+        #[unsafe(method(resetLanguage:))]
+        fn reset_language(&self, _sender: &AnyObject) {
+            with_app(App::reset_language);
+        }
+
         #[unsafe(method(toggleSpelling:))]
         fn toggle_spelling(&self, _sender: &AnyObject) {
             with_app(App::toggle_spelling);

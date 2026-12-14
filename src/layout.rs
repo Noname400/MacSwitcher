@@ -288,6 +288,10 @@ pub fn changes<'a>(
             candidates.push(candidate);
             continue;
         }
+        if crate::candidates::expressive(&token.folded) {
+            candidates.push(candidate);
+            continue;
+        }
         if contains(Dictionary::Tools, &token.folded) {
             candidate.state = State::Fixed;
             candidate.tool = true;

@@ -72,6 +72,11 @@ fn language(source: CFTypeRef) -> Option<String> {
 }
 
 impl Layouts {
+    /// Only use the map prepared for this planning pass.
+    pub fn active_map(&self) -> Option<&CharMap> {
+        self.other.as_ref().map(|_| &self.map)
+    }
+
     pub fn new() -> Self {
         Self {
             map: CharMap::new(),

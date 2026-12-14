@@ -306,11 +306,85 @@ fn mixed_kit_sentence_at_live_word_boundaries() {
         } else {
             InputStyle::Literal
         };
-        let plan = plan_input(part, layout, &entries, &data.typos, style, true).in_recent_text(bounds);
+        let mut plan = plan_input(part, layout, &entries, &data.typos, style, true).in_recent_text(bounds);
+        if prose {
+            macswitcher_core::candidates::Candidates {
+                map: &map,
+                words: &data.words,
+                tools: &data.tools,
+                personal: &personal,
+                known_form: &|_| false,
+            }
+            .complete(line, &mut plan, &guess);
+        }
         combine_changes(plan.layout, &plan.terms)
     };
 
     for (prose, input, expected) in [
+        (
+            true,
+            "сегодня нужно снова инфомраиця",
+            "сегодня нужно снова информация",
+        ),
+        (
+            true,
+            "сегодня нужно снова byajvhfbwz",
+            "сегодня нужно снова информация",
+        ),
+        (
+            true,
+            "please check this infomraiton",
+            "please check this information",
+        ),
+        (true, "инфомраиця", "инфомраиця"),
+        (
+            true,
+            "сегодня нужно снова /инфомраиця",
+            "сегодня нужно снова /инфомраиця",
+        ),
+        (
+            true,
+            "класссс неееет блииин привееет",
+            "класссс неееет блииин привееет",
+        ),
+        (
+            true,
+            "сегодня нужно снова jabutttnm",
+            "сегодня нужно снова офигеееть",
+        ),
+        (true, "сегодня нужно снова jgffff", "сегодня нужно снова опаааа"),
+        (
+            true,
+            "сегодня нужно снова ghjdhtbnm",
+            "сегодня нужно снова проверить",
+        ),
+        (true, "please check this учфьзуд", "please check this example"),
+        (true, "сегодня нужно снова ghbdn", "сегодня нужно снова привет"),
+        (true, "please check this ghbdn", "please check this ghbdn"),
+        (true, "сегодня нужно снова djjjjj!", "сегодня нужно снова вооооо!"),
+        (
+            true,
+            "вооооо дааа урааа ну sooo coool!",
+            "вооооо дааа урааа ну sooo coool!",
+        ),
+        (
+            true,
+            "сегодня нужно снова /ghbdn git",
+            "сегодня нужно снова /ghbdn git",
+        ),
+        (false, "сегодня нужно снова ghbdn", "сегодня нужно снова ghbdn"),
+        (
+            true,
+            "почему  я запускаю так worker@working ~/github % blackbox у меян открывается старый интерфейс а через target jnrhsdftnmcz новый",
+            "почему я запускаю так worker@working ~/github % blackbox у меня открывается старый интерфейс, а через target открывается новый",
+        ),
+        (true, "можно греться и смотреться", "можно греться и смотреться"),
+        (
+            true,
+            "bynthatc [hfvftn вертикальные полосы с разрывами",
+            "интерфейс хромает вертикальные полосы с разрывами",
+        ),
+        (true, "интерфес храмает", "интерфейс хромает"),
         (
             true,
             "посмотри как сделан kit b dct;t что тоидет не так",
@@ -339,7 +413,11 @@ fn mixed_kit_sentence_at_live_word_boundaries() {
     ] {
         let mut line = Vec::new();
         let mut bounds = InputBoundaries::default();
-        for word in input.split_whitespace() {
+        for word in input.split(' ') {
+            if word.is_empty() {
+                line.push(b' ' as u16);
+                continue;
+            }
             line.extend(t(word));
             let edits = on_space(&line, bounds, prose);
             let corrected = apply_changes(&line, &edits);
@@ -362,6 +440,57 @@ fn mixed_kit_sentence_at_live_word_boundaries() {
         line.pop();
         assert_eq!(String::from_utf16_lossy(&line), expected, "{input}");
     }
+}
+
+#[test]
+fn learned_language_only_supplements_short_context() {
+    use macswitcher_core::candidates::{Candidates, LanguageProfile};
+    let data = resources();
+    let candidates = Candidates {
+        map: &char_map(),
+        words: &data.words,
+        tools: &data.tools,
+        personal: &Dictionary::new(),
+        known_form: &|_| false,
+    };
+    let mut profile = LanguageProfile::default();
+    for _ in 0..24 {
+        profile.observe(&t("сегодня"), &data.words, &data.tools);
+    }
+    let saved = profile.balance();
+    for ignored in ["git status", "~/github", "worker@working", "вооооо", "git"] {
+        profile.observe(&t(ignored), &data.words, &data.tools);
+    }
+    assert_eq!(saved, profile.balance());
+    let solve = |text: &str, profile| {
+        let line = t(text);
+        let mut plan = plan_input(
+            &line,
+            vec![],
+            &Glossary::new(),
+            &data.typos,
+            InputStyle::Literal,
+            true,
+        );
+        candidates.complete_with_profile(
+            &line,
+            &mut plan,
+            &|w| spelling_suggestion(w, &data.words, &|_| None),
+            profile,
+        );
+        String::from_utf16_lossy(&apply_changes(&line, &plan.terms.edits))
+    };
+    let restored = LanguageProfile::restore(saved);
+    assert_eq!(solve("сегодня нужно ghbdn", &restored), "сегодня нужно привет");
+    assert_eq!(
+        solve("please check this учфьзуд", &restored),
+        "please check this example"
+    );
+    assert_eq!(solve("ghbdn", &restored), "ghbdn");
+    assert_eq!(
+        solve("сегодня нужно ghbdn", &LanguageProfile::default()),
+        "сегодня нужно ghbdn"
+    );
 }
 
 #[test]

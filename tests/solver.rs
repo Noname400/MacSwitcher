@@ -223,6 +223,16 @@ fn a_single_letter_follows_the_weights_and_the_app() {
 }
 
 #[test]
+fn audit_is_recognized_without_neighbours() {
+    let solver = Solver::new();
+    for strict in [false, true] {
+        assert_eq!(solver.solve("felbn", strict), "аудит");
+        assert_eq!(solver.solve("\"felbn\"", strict), "\"аудит\"");
+        assert_eq!(solver.solve("audit", strict), "audit");
+    }
+}
+
+#[test]
 fn strict_mode_requires_context_for_two_letter_russian_words() {
     let solver = Solver::new();
     assert_eq!(solver.solve("yt", false), "не");

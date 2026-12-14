@@ -98,6 +98,8 @@ pub struct App {
     pub last_key: f64,
     pub paused: bool,
     pub spelling_enabled: bool,
+    pub language: macswitcher_core::candidates::LanguageProfile,
+    pub saved_balance: isize,
     pub swallow_key_up: i32,
     pub prefix: bool,
     pub status_item: Option<Retained<AnyObject>>,

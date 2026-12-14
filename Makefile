@@ -12,7 +12,7 @@ MACOSX_DEPLOYMENT_TARGET := 13.0
 # ad hoc ("-") signatures change with every build and macOS forgets the grant.
 SIGN_IDENTITY ?= $(or $(shell security find-identity -v -p codesigning 2>/dev/null | \
 	awk '/Apple Development|Developer ID Application|MacSwitcher Local/ {print $$2; exit}'),-)
-SOURCES := $(wildcard src/*.rs src/app/*.rs) Cargo.toml Cargo.lock Resources/russian.fst
+SOURCES := $(wildcard src/*.rs src/app/*.rs) Cargo.toml Cargo.lock Resources/russian.fst Resources/expressions.txt
 DATA := Resources/Russian-Words-LICENSE.txt Resources/en.txt Resources/ru.txt Resources/developer.txt \
         Resources/Wordlists-LICENSE.txt Resources/tmux-ru.sh Resources/tools.txt Resources/typos.tsv \
         Resources/MacSwitcher.icns Resources/SwitchKeyTemplate.pdf
