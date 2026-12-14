@@ -95,7 +95,8 @@ if shutil.which("zsh"):
 for shell, flags in shells:
     with tempfile.TemporaryDirectory() as work:
         base = ["tmux", "-u", "-S", str(Path(work) / "edits.sock")]
-        tmux("-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "16",
+        # Wide enough for the longest test line after any inherited prompt.
+        tmux("-f", "/dev/null", "new-session", "-d", "-x", "240", "-y", "16",
              shlex.join([shutil.which(shell)] + flags))
         try:
             def send(*arguments):

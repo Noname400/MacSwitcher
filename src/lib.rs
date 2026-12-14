@@ -6,6 +6,7 @@ pub mod layout;
 pub mod phrase;
 pub mod rules;
 pub mod shortcuts;
+pub mod spelling;
 pub mod terminal;
 pub mod text;
 pub mod vocabulary;

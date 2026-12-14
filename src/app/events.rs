@@ -1,9 +1,7 @@
 //! The event tap callback, key classification, the status menu and the
 //! one-second status tick.
 
-use crate::app::actions::{
-    CASE_FLAGS, COMMAND_FLAGS, EVENT_TAG, REPLAY_TAG, bundle_id,
-};
+use crate::app::actions::{CASE_FLAGS, COMMAND_FLAGS, EVENT_TAG, REPLAY_TAG, bundle_id};
 use crate::app::focus::{Focus, is_terminal, manual_by_default};
 use crate::app::platform::*;
 use crate::app::shortcuts::chord_flags;
@@ -44,8 +42,7 @@ impl App {
             | (1u64 << K_CG_EVENT_KEY_UP)
             | (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
             | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
-            | (1u64 << K_CG_EVENT_OTHER_MOUSE_DOWN)
-            | (1u64 << K_CG_EVENT_SCROLL_WHEEL);
+            | (1u64 << K_CG_EVENT_OTHER_MOUSE_DOWN);
         // SAFETY: the callback lives for the process lifetime and the context is
         // unused because state lives in a process-wide slot.
         let tap = unsafe {
@@ -86,7 +83,10 @@ impl App {
         let trusted = unsafe { AXIsProcessTrustedWithOptions(dictionary) };
         // `prompt` is autoreleased (+0); only the dictionary is owned here.
         unsafe { CFRelease(dictionary as CFTypeRef) };
-        log(&format!("request_access trusted={trusted} sender={}", sender.is_some()));
+        log(&format!(
+            "request_access trusted={trusted} sender={}",
+            sender.is_some()
+        ));
         if trusted {
             self.install_tap();
             if self.tap.is_null() && !self.paused {
@@ -100,11 +100,14 @@ impl App {
     pub fn tick(&mut self) {
         if self.tap.is_null() && !self.paused {
             self.install_tap();
+        } else if !self.tap.is_null() && !self.paused && !unsafe { CGEventTapIsEnabled(self.tap) } {
+            // macOS disables a tap that answered too slowly. The callback
+            // normally re-enables it; this covers a missed notification.
+            log("tap: found disabled, enabling again");
+            unsafe { CGEventTapEnable(self.tap, true) };
         }
         let secure = secure_input();
-        if self.last_key != 0.0
-            && (secure || (!self.prefix && monotonic() - self.last_key > 30.0))
-        {
+        if self.last_key != 0.0 && (secure || (!self.prefix && monotonic() - self.last_key > 30.0)) {
             self.reset();
         }
         let Some(item) = self.status_item.as_ref() else {
@@ -143,8 +146,14 @@ impl App {
     }
 
     pub fn handle(&mut self, proxy: CGEventTapProxy, type_: u32, event: CGEventRef) -> CGEventRef {
-        if type_ == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT || type_ == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
-        {
+        self.tap_proxy = proxy;
+        let result = self.handle_event(proxy, type_, event);
+        self.tap_proxy = std::ptr::null();
+        result
+    }
+
+    fn handle_event(&mut self, proxy: CGEventTapProxy, type_: u32, event: CGEventRef) -> CGEventRef {
+        if type_ == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT || type_ == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT {
             self.reset();
             self.swallow_key_up = -1;
             if !self.tap.is_null() && !self.paused {
@@ -165,8 +174,7 @@ impl App {
                 return std::ptr::null();
             }
         }
-        if self.terminal_job.is_some() && (type_ == K_CG_EVENT_KEY_DOWN || type_ == K_CG_EVENT_KEY_UP)
-        {
+        if self.terminal_job.is_some() && (type_ == K_CG_EVENT_KEY_DOWN || type_ == K_CG_EVENT_KEY_UP) {
             let key = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u16;
             if type_ == K_CG_EVENT_KEY_UP && self.swallow_key_up == key as i32 {
                 self.swallow_key_up = -1;
@@ -201,8 +209,7 @@ impl App {
             return event;
         }
         let code = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u16;
-        if self.prefix_original.is_some() && (code != self.prefix_code || type_ == K_CG_EVENT_KEY_UP)
-        {
+        if self.prefix_original.is_some() && (code != self.prefix_code || type_ == K_CG_EVENT_KEY_UP) {
             self.restore_prefix_layout();
         }
         if type_ == K_CG_EVENT_KEY_UP {
@@ -267,8 +274,7 @@ impl App {
             self.shortcuts.is_prefix(key),
             flags & (COMMAND_FLAGS | K_CG_EVENT_FLAG_SECONDARY_FN) != 0,
         );
-        if use_key == KeyUse::Prefix || use_key == KeyUse::PrefixCommand || use_key == KeyUse::Shortcut
-        {
+        if use_key == KeyUse::Prefix || use_key == KeyUse::PrefixCommand || use_key == KeyUse::Shortcut {
             self.reset();
             self.prefix = use_key == KeyUse::Prefix;
             if self.prefix
@@ -279,7 +285,10 @@ impl App {
                 // Terminal protocols may otherwise receive Ctrl + a Cyrillic character.
                 self.layouts.refresh();
                 let source = self.layouts.source_id();
-                if source.is_some() && self.layouts.select_for_character('b' as u16) && source != self.layouts.source_id() {
+                if source.is_some()
+                    && self.layouts.select_for_character('b' as u16)
+                    && source != self.layouts.source_id()
+                {
                     self.prefix_original = source;
                     self.prefix_latin = self.layouts.source_id();
                     self.prefix_owner = pid;
@@ -310,12 +319,11 @@ impl App {
             keyboard = unsafe { LMGetKbdType() };
         }
         if let Some(pending) = self.pending_input_switch.take()
-            && Some(pending) != self.layouts.other_id() {
-                self.reset();
-            }
-        if expected.is_some()
-            && (expected != self.layouts.source_id() || keyboard != self.keyboard)
+            && Some(pending) != self.layouts.other_id()
         {
+            self.reset();
+        }
+        if expected.is_some() && (expected != self.layouts.source_id() || keyboard != self.keyboard) {
             if keyboard == self.keyboard && expected == self.layouts.other_id() {
                 self.word.clear();
                 self.last_changes.clear();
@@ -398,11 +406,23 @@ impl App {
         let alternate = self.layouts.character_for_key(code, flags, keyboard, true);
         if self.word.starts_new_word() {
             let next = Focus::capture(pid, bundle.as_deref(), own_pid());
-            if next.is_none() || self.focus.as_ref().is_some_and(|focus| !focus.matches(next.as_ref().unwrap())) {
-                self.recent.clear();
-                self.boundaries = Default::default();
+            // Earlier words stay as context unless the focus visibly moved.
+            // Apps without an accessibility tree (Electron) never report a
+            // focus; clicks, shortcuts and app switches reset the state there.
+            let mut keep_field = false;
+            if let (Some(stored), Some(captured)) = (&self.focus, &next)
+                && !stored.matches(captured)
+            {
+                if stored.same_window_proxy(captured) {
+                    keep_field = captured.window_only();
+                } else {
+                    self.recent.clear();
+                    self.boundaries = Default::default();
+                }
             }
-            self.focus = next;
+            if next.is_some() && !keep_field {
+                self.focus = next;
+            }
             self.starting_source = self.layouts.source_id();
             self.starting_other = self.layouts.other_id();
             self.keyboard = keyboard;
@@ -446,18 +466,32 @@ impl App {
             let _item = add("Разрешить доступ к клавиатуре…", Some("requestAccess:"), "");
         }
         if self.layouts.other_id().is_none() {
-            let _item = add("Добавьте или выберите раскладки RU и EN", Some("openKeyboard:"), "");
+            let _item = add(
+                "Добавьте или выберите раскладки RU и EN",
+                Some("openKeyboard:"),
+                "",
+            );
         }
-        let shortcut_title = format!("{}   Исправить слово / отменить", self.shortcuts.correction_name());
+        let shortcut_title = format!(
+            "{}   Исправить слово / отменить",
+            self.shortcuts.correction_name()
+        );
         add(&shortcut_title, None, "");
         if self.shortcuts.conflict(self.shortcuts.correction).is_some() {
-            let _item = add("Конфликт сочетания — выбрать другое…", Some("recordCorrection:"), "");
+            let _item = add(
+                "Конфликт сочетания — выбрать другое…",
+                Some("recordCorrection:"),
+                "",
+            );
         }
         let keyboard = add("Клавиатура и tmux", None, "");
         let settings = ui::new_menu("Клавиатура и tmux");
         for (title, action) in [
             ("Сочетание для исправления…".to_string(), "recordCorrection:"),
-            (format!("Префикс tmux…   {}", self.shortcuts.prefix_name()), "recordPrefix:"),
+            (
+                format!("Префикс tmux…   {}", self.shortcuts.prefix_name()),
+                "recordPrefix:",
+            ),
             ("Команды tmux в русской раскладке…".to_string(), "showTmux:"),
         ] {
             let entry = ui::menu_item(&title, Some(action), "");
@@ -468,7 +502,22 @@ impl App {
         }
         ui::attach_menu(&keyboard, &settings);
         let _item = add("Личный словарь…", Some("openGlossary:"), "");
-        let _item = add(if self.paused { "Возобновить" } else { "Приостановить" }, Some("togglePause:"), "");
+        let spelling = add("Подбирать исправления опечаток", Some("toggleSpelling:"), "");
+        let checked = if self.spelling_enabled {
+            ui::CONTROL_STATE_ON
+        } else {
+            0
+        };
+        ui::set_state(&spelling, checked);
+        let _item = add(
+            if self.paused {
+                "Возобновить"
+            } else {
+                "Приостановить"
+            },
+            Some("togglePause:"),
+            "",
+        );
         let login = add("Запускать при входе", Some("toggleLogin:"), "");
         let status = login_status();
         ui::set_state(&login, if status == 1 { ui::CONTROL_STATE_ON } else { 0 });
@@ -477,6 +526,13 @@ impl App {
         }
         ui::add_menu_item(menu, &ui::separator());
         let _item = add("Завершить MacSwitcher", Some("quit:"), "");
+    }
+
+    pub fn toggle_spelling(&mut self) {
+        self.spelling_enabled = !self.spelling_enabled;
+        let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+        defaults.setBool_forKey(!self.spelling_enabled, &ns_str("disableSpellingSuggestions"));
+        self.reset();
     }
 
     pub fn toggle_pause(&mut self) {
@@ -652,4 +708,3 @@ unsafe fn dictionary_with_object(value: *mut AnyObject, key: CFStringRef) -> CFD
         Retained::into_raw(dictionary) as CFDictionaryRef
     }
 }
-

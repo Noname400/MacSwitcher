@@ -61,10 +61,13 @@ pub enum SuffixEdit {
     Unchanged,
     Written,
     InputPosted,
+    /// The host accepted the write but has not published the new text yet.
+    Accepted,
     Unconfirmed,
 }
 
 pub struct Focus {
+    hermes: bool,
     pid: i32,
     element: AXUIElementRef,
     window_only: bool,
@@ -136,6 +139,19 @@ fn children(element: AXUIElementRef, attribute: CFStringRef) -> Vec<CFTypeRef> {
     result
 }
 
+fn read_suffix(mut check: impl FnMut() -> bool, retry: bool) -> bool {
+    let start = std::time::Instant::now();
+    if check() {
+        return true;
+    }
+    if !retry || start.elapsed().as_millis() >= 5 {
+        return false;
+    }
+    // Allow the previous key to reach the host. Never retry a write.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    check()
+}
+
 impl Focus {
     pub fn capture(pid: i32, bundle: Option<&str>, own_pid: i32) -> Option<Focus> {
         // SAFETY: secure input state is a Carbon query.
@@ -153,9 +169,7 @@ impl Focus {
         let mut element = {
             let mut value: CFTypeRef = std::ptr::null();
             // SAFETY: valid application element and out pointer.
-            error = unsafe {
-                AXUIElementCopyAttributeValue(application, consts().focus_ui, &mut value)
-            };
+            error = unsafe { AXUIElementCopyAttributeValue(application, consts().focus_ui, &mut value) };
             if error == K_AX_ERROR_SUCCESS && !value.is_null() {
                 Some(value)
             } else {
@@ -163,12 +177,22 @@ impl Focus {
             }
         };
         let window_only = element.is_none();
-        if window_only {
-            crate::app::state::log(&format!(
-                "capture: no focused element error={error} bundle={bundle:?}"
-            ));
+        let chromium = matches!(bundle, Some("org.tabby" | "com.google.Chrome"));
+        if window_only && chromium {
+            thread_local! {
+                static REQUEST: std::cell::Cell<(i32, f64)> = const { std::cell::Cell::new((0, 0.0)) };
+            }
+            REQUEST.with(|request| {
+                let (last, time) = request.get();
+                let now = crate::app::state::monotonic();
+                if last != pid || now - time > 30.0 {
+                    request.set((pid, now));
+                    super::request_tree(application);
+                    crate::app::state::log(&format!("focus: request tree error={error} bundle={bundle:?}"));
+                }
+            });
         }
-        if window_only && is_terminal(bundle) {
+        if window_only && (is_terminal(bundle) || chromium) {
             element = attr_value(application, consts().focus_window);
         }
         cf_release(application);
@@ -176,8 +200,9 @@ impl Focus {
 
         unsafe { AXUIElementSetMessagingTimeout(element, 0.035) };
         let role = attr_string(element, consts().role);
-        let secure = attr_string(element, consts().subrole)
-            .is_some_and(|subrole| unsafe { CFEqual(&*subrole as *const NSString as CFTypeRef, consts().secure_field) });
+        let secure = attr_string(element, consts().subrole).is_some_and(|subrole| unsafe {
+            CFEqual(&*subrole as *const NSString as CFTypeRef, consts().secure_field)
+        });
         if role.is_none() || secure {
             cf_release(element);
             return None;
@@ -188,6 +213,7 @@ impl Focus {
             "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
         );
         Some(Focus {
+            hermes: bundle == Some("com.nousresearch.hermes"),
             pid,
             element,
             window_only,
@@ -240,6 +266,29 @@ impl Focus {
                 .is_some_and(|range| range.location >= 0 && range.length == 0)
     }
 
+    pub fn window_only(&self) -> bool {
+        self.window_only
+    }
+
+    // Only a window and its own child, never two different fields.
+    pub fn same_window_proxy(&self, other: &Focus) -> bool {
+        if self.pid != other.pid || self.window_only == other.window_only {
+            return false;
+        }
+        let (window, field) = if self.window_only {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let key = ns_str("AXWindow");
+        let Some(parent) = attr_value(field.element, Retained::as_ptr(&key).cast()) else {
+            return false;
+        };
+        let same = unsafe { CFEqual(parent, window.element) };
+        cf_release(parent);
+        same
+    }
+
     pub fn matches(&self, other: &Focus) -> bool {
         self.pid == other.pid
             && self.window_only == other.window_only
@@ -272,17 +321,19 @@ impl Focus {
             caret = selection.location as usize;
         }
         if let Some(range) = attr_range(reference, consts().visible_range)
-            && range.length > 0 && range.length <= 32768
-                && let Some(screen) = ax_characters(reference, range)
-                    && screen.length() > 0 {
-                        let location = range.location as usize;
-                        caret = if caret >= location && caret - location <= screen.length() {
-                            caret - location
-                        } else {
-                            usize::MAX
-                        };
-                        return Some((screen, caret));
-                    }
+            && range.length > 0
+            && range.length <= 32768
+            && let Some(screen) = ax_characters(reference, range)
+            && screen.length() > 0
+        {
+            let location = range.location as usize;
+            caret = if caret >= location && caret - location <= screen.length() {
+                caret - location
+            } else {
+                usize::MAX
+            };
+            return Some((screen, caret));
+        }
         terminal_value(reference, caret)
     }
 
@@ -322,13 +373,14 @@ impl Focus {
                     .and_then(|range| terminal_value(area, range.location as usize))
                     .map(|(value, caret)| (crate::app::platform::text(&value), caret));
                 if let Some((value, caret)) = snapshot
-                    && accepts(&value, caret) {
-                        if candidate.is_none() {
-                            candidate = Some((area, value, caret));
-                            continue;
-                        }
-                        ambiguous = true;
+                    && accepts(&value, caret)
+                {
+                    if candidate.is_none() {
+                        candidate = Some((area, value, caret));
+                        continue;
                     }
+                    ambiguous = true;
+                }
             }
             cf_release(area);
         }
@@ -354,14 +406,15 @@ impl Focus {
         cf_release(application);
         let bar = bar?;
         let mut result = None;
-        'outer: for top in children(bar, consts().children) {
+        for top in children(bar, consts().children) {
             let title = attr_string(top, consts().title);
             let identifier = attr_string(top, consts().identifier);
-            let named = title
+            let named = title.as_ref().is_some_and(|title| {
+                matches!(title.to_string().as_str(), "Edit" | "Правка" | "Редактирование")
+            }) || identifier
                 .as_ref()
-                .is_some_and(|title| matches!(title.to_string().as_str(), "Edit" | "Правка" | "Редактирование"))
-                || identifier.as_ref().is_some_and(|value| value.to_string() == "editMenu");
-            if !named {
+                .is_some_and(|value| value.to_string() == "editMenu");
+            if !named || result.is_some() {
                 cf_release(top);
                 continue;
             }
@@ -372,12 +425,12 @@ impl Focus {
                     let paste = name
                         .as_ref()
                         .is_some_and(|name| matches!(name.to_string().as_str(), "Paste" | "Вставить"))
-                        || identifier.as_ref().is_some_and(|value| value.to_string() == "paste:");
-                    if paste && attr_bool(entry, consts().enabled) {
+                        || identifier
+                            .as_ref()
+                            .is_some_and(|value| value.to_string() == "paste:");
+                    if result.is_none() && paste && attr_bool(entry, consts().enabled) {
                         result = Some(entry);
-                        cf_release(menu);
-                        cf_release(top);
-                        break 'outer;
+                        continue;
                     }
                     cf_release(entry);
                 }
@@ -441,6 +494,13 @@ impl Focus {
         if std::env::var_os("MACSWITCHER_FORCE_BLIND").is_some() {
             return false;
         }
+        read_suffix(
+            || self.suffix_matches(suffix, automatic),
+            automatic && self.text_role,
+        )
+    }
+
+    fn suffix_matches(&self, suffix: &str, automatic: bool) -> bool {
         let Some(range) = attr_range(self.element, consts().selected_range) else {
             crate::app::state::log(&format!(
                 "can_replace: no selected range text_role={} automatic={automatic}",
@@ -480,6 +540,9 @@ impl Focus {
 // Keep AX reads, selection changes and text submission distinct. A submitted
 // key event is ordered with physical input, but its AX snapshot can still be stale.
 trait TextField {
+    fn delayed_selection(&self) -> bool {
+        false
+    }
     fn selection(&self) -> Option<CFRange>;
     fn select(&self, range: CFRange) -> bool;
     fn matches_text(&self, range: CFRange, expected: &str) -> bool;
@@ -489,6 +552,10 @@ trait TextField {
 }
 
 impl TextField for Focus {
+    fn delayed_selection(&self) -> bool {
+        self.hermes
+    }
+
     fn selection(&self) -> Option<CFRange> {
         attr_range(self.element, consts().selected_range)
     }
@@ -509,10 +576,13 @@ impl TextField for Focus {
     }
 
     fn writable(&self) -> bool {
+        // Hermes reports AXSelectedText as writable and returns success,
+        // but the composer keeps the original text. Use verified input.
+        if self.hermes {
+            return false;
+        }
         let mut writable = 0u8;
-        unsafe {
-            AXUIElementIsAttributeSettable(self.element, consts().selected_text, &mut writable)
-        };
+        unsafe { AXUIElementIsAttributeSettable(self.element, consts().selected_text, &mut writable) };
         writable != 0
     }
 
@@ -558,19 +628,47 @@ fn replace_field_suffix(
         Some(current) if current == source && field.select(old) => SuffixEdit::Unchanged,
         _ => SuffixEdit::Unconfirmed,
     };
+    // Hosts that publish selection asynchronously may still report the old
+    // caret after accepting our selection. Withdraw it explicitly, so a
+    // fallback that deletes by key cannot hit a selection that lands late.
+    let withdraw = || match field.selection() {
+        Some(current) if current == old || current == source => {
+            if field.select(old) && field.selection() == Some(old) {
+                SuffixEdit::Unchanged
+            } else {
+                SuffixEdit::Unconfirmed
+            }
+        }
+        _ => SuffixEdit::Unconfirmed,
+    };
     if source.length != length {
         return SuffixEdit::Unchanged;
     }
     if old.length == 0 {
         if !field.matches_text(source, suffix) {
+            crate::app::state::log("field: source mismatch");
             return SuffixEdit::Unchanged;
         }
         if !field.select(source) {
-            return restore();
+            crate::app::state::log("field: selection refused");
+            return withdraw();
         }
     }
-    if field.selection() != Some(source) || !field.selected_matches(source, suffix) {
-        return restore();
+    // Some editors publish the original caret briefly after AXSelect.
+    // Retry the read only, never a write or a different user selection.
+    let start = std::time::Instant::now();
+    let mut range = field.selection();
+    let budget = if field.delayed_selection() { 22 } else { 3 };
+    while old.length == 0 && range == Some(old) && start.elapsed().as_millis() < budget {
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        range = field.selection();
+    }
+    let selected = range == Some(source);
+    if !selected || !field.selected_matches(source, suffix) {
+        crate::app::state::log(&format!(
+            "field: selection not confirmed range_matches={selected}"
+        ));
+        return if old.length == 0 { withdraw() } else { restore() };
     }
     if !writable {
         return if post_input.is_some_and(|post| post(source)) {
@@ -581,6 +679,7 @@ fn replace_field_suffix(
     }
 
     let accepted = field.write_selection(replacement);
+    crate::app::state::log(&format!("field: AX write accepted={accepted}"));
     let output = CFRange::make(source.location, replacement.encode_utf16().count() as isize);
     if field.matches_text(output, replacement) {
         let end = CFRange::make(output.location + output.length, 0);
@@ -598,11 +697,7 @@ fn replace_field_suffix(
             _ => SuffixEdit::Unconfirmed,
         };
     }
-    if accepted {
-        SuffixEdit::Unconfirmed
-    } else {
-        restore()
-    }
+    if accepted { SuffixEdit::Accepted } else { restore() }
 }
 
 fn terminal_value(reference: AXUIElementRef, caret: usize) -> Option<(Retained<NSString>, usize)> {
@@ -612,9 +707,17 @@ fn terminal_value(reference: AXUIElementRef, caret: usize) -> Option<(Retained<N
         let caret = if caret <= length { caret } else { usize::MAX };
         return Some((value, caret));
     }
-    let end = if caret <= length { caret.saturating_add(4096).min(length) } else { length };
+    let end = if caret <= length {
+        caret.saturating_add(4096).min(length)
+    } else {
+        length
+    };
     let start = end.saturating_sub(32768);
-    let caret = if (start..=end).contains(&caret) { caret - start } else { usize::MAX };
+    let caret = if (start..=end).contains(&caret) {
+        caret - start
+    } else {
+        usize::MAX
+    };
     let range = objc2_foundation::NSRange::new(start, end - start);
     Some((value.substringWithRange(range), caret))
 }
@@ -648,10 +751,7 @@ fn find_terminal_areas(
     *remaining -= 1;
     let role = attr_string(node, consts().role);
     if role.is_some_and(|role| unsafe {
-        CFEqual(
-            &*role as *const NSString as CFTypeRef,
-            consts().text_area_role,
-        )
+        CFEqual(&*role as *const NSString as CFTypeRef, consts().text_area_role)
     }) {
         found.push(retained(node));
         return;
@@ -671,12 +771,30 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
+    #[test]
+    fn lagging_field_gets_one_more_read_before_any_write() {
+        let mut reads = 0;
+        let delayed = || {
+            reads += 1;
+            reads == 2
+        };
+        assert!(read_suffix(delayed, true));
+        assert_eq!(reads, 2);
+        let stale = || {
+            reads += 1;
+            false
+        };
+        assert!(!read_suffix(stale, false));
+        assert_eq!(reads, 3);
+    }
+
     // The editor can finish a paste before Accessibility publishes the new
     // value/selection. AX selection writes still affect the real caret.
     struct Editor {
         value: RefCell<Vec<u16>>,
         caret: Cell<CFRange>,
         published: RefCell<Option<(Vec<u16>, CFRange)>>,
+        stale_once: Cell<Option<CFRange>>,
         writable: bool,
     }
 
@@ -687,6 +805,7 @@ mod tests {
                 value: RefCell::new(format!("{prefix}хвост").encode_utf16().collect()),
                 caret: Cell::new(CFRange::make(prefix.encode_utf16().count() as isize, 0)),
                 published: RefCell::new(None),
+                stale_once: Cell::new(None),
                 writable,
             }
         }
@@ -722,6 +841,11 @@ mod tests {
 
     impl TextField for Editor {
         fn selection(&self) -> Option<CFRange> {
+            if self.caret.get().length > 0
+                && let Some(old) = self.stale_once.take()
+            {
+                return Some(old);
+            }
             Some(
                 self.published
                     .borrow()
@@ -760,6 +884,17 @@ mod tests {
     }
 
     #[test]
+    fn delayed_selection_is_verified_before_writing_once() {
+        let editor = Editor::new(true);
+        editor.stale_once.set(editor.selection());
+        assert_eq!(
+            replace_field_suffix(&editor, "пуш", "push ", None),
+            SuffixEdit::Accepted
+        );
+        editor.type_ahead();
+    }
+
+    #[test]
     fn fast_typing_after_paste_with_stale_or_delayed_editor() {
         for already_inserted in [false, true] {
             let editor = Editor::new(false);
@@ -788,7 +923,7 @@ mod tests {
         let editor = Editor::new(true);
         assert_eq!(
             replace_field_suffix(&editor, "пуш", "push ", None),
-            SuffixEdit::Unconfirmed
+            SuffixEdit::Accepted
         );
         editor.type_ahead();
     }

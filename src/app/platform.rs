@@ -30,7 +30,6 @@ pub const K_CG_EVENT_KEY_UP: u32 = 11;
 pub const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 pub const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 pub const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
-pub const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
 
 pub const K_CG_EVENT_TARGET_UNIX_PROCESS_ID: u32 = 40;
 pub const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
@@ -64,7 +63,13 @@ pub const KVK_KEYPAD_ENTER: u16 = 0x4C;
 
 pub const K_AX_ERROR_SUCCESS: i32 = 0;
 pub const K_AX_ERROR_CANNOT_COMPLETE: i32 = -25_204;
-pub const K_AX_ERROR_PARAMETERIZED_ATTRIBUTE_UNSUPPORTED: i32 = -25_212;
+pub const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25_205;
+pub const K_AX_ERROR_NO_VALUE: i32 = -25_212;
+pub const K_AX_ERROR_PARAMETERIZED_ATTRIBUTE_UNSUPPORTED: i32 = -25_213;
+
+/// Carbon and CoreFoundation `Boolean` is an unsigned char. Rust's `bool`
+/// must be exactly 0 or 1, so these calls are read as bytes.
+pub type Boolean = u8;
 pub const K_AX_VALUE_TYPE_CF_RANGE: u32 = 4;
 
 #[repr(C)]
@@ -87,13 +92,10 @@ unsafe extern "C" {}
 unsafe extern "C" {
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFRelease(cf: CFTypeRef);
-    pub fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> bool;
+    #[link_name = "CFEqual"]
+    fn cf_equal_raw(a: CFTypeRef, b: CFTypeRef) -> Boolean;
     pub fn CFGetTypeID(cf: CFTypeRef) -> usize;
-    pub fn CFMachPortCreateRunLoopSource(
-        allocator: CFTypeRef,
-        port: CFTypeRef,
-        order: isize,
-    ) -> CFTypeRef;
+    pub fn CFMachPortCreateRunLoopSource(allocator: CFTypeRef, port: CFTypeRef, order: isize) -> CFTypeRef;
     pub fn CFRunLoopGetMain() -> CFTypeRef;
     pub static kCFRunLoopCommonModes: CFStringRef;
     pub fn CFRunLoopAddSource(runloop: CFTypeRef, source: CFTypeRef, mode: CFStringRef);
@@ -113,10 +115,16 @@ unsafe extern "C" {
         place: u32,
         options: u32,
         events_of_interest: u64,
-        callback: unsafe extern "C" fn(CGEventTapProxy, u32, CGEventRef, *mut core::ffi::c_void) -> CGEventRef,
+        callback: unsafe extern "C" fn(
+            CGEventTapProxy,
+            u32,
+            CGEventRef,
+            *mut core::ffi::c_void,
+        ) -> CGEventRef,
         user_info: *mut core::ffi::c_void,
     ) -> CGEventTapRef;
     pub fn CGEventTapEnable(tap: CGEventTapRef, enable: bool);
+    pub fn CGEventTapIsEnabled(tap: CGEventTapRef) -> bool;
     pub fn CGEventTapPostEvent(proxy: CGEventTapProxy, event: CGEventRef);
     pub fn CGEventPost(location: u32, event: CGEventRef);
     pub fn CGEventPostToPid(pid: i32, event: CGEventRef);
@@ -134,8 +142,10 @@ unsafe extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    pub fn AXIsProcessTrusted() -> bool;
-    pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    #[link_name = "AXIsProcessTrusted"]
+    fn ax_is_process_trusted_raw() -> Boolean;
+    #[link_name = "AXIsProcessTrustedWithOptions"]
+    fn ax_is_process_trusted_with_options_raw(options: CFDictionaryRef) -> Boolean;
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     pub fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout: f32) -> i32;
     pub fn AXUIElementCopyAttributeValue(
@@ -161,7 +171,8 @@ unsafe extern "C" {
     ) -> i32;
     pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
     pub fn AXValueCreate(value_type: u32, value: *const core::ffi::c_void) -> AXValueRef;
-    pub fn AXValueGetValue(value: AXValueRef, value_type: u32, out: *mut core::ffi::c_void) -> bool;
+    #[link_name = "AXValueGetValue"]
+    fn ax_value_get_value_raw(value: AXValueRef, value_type: u32, out: *mut core::ffi::c_void) -> Boolean;
     pub fn AXValueGetTypeID() -> usize;
 }
 
@@ -184,9 +195,38 @@ unsafe extern "C" {
         actual_length: *mut usize,
         characters: *mut u16,
     ) -> i32;
-    pub fn LMGetKbdType() -> u32;
-    pub fn IsSecureEventInputEnabled() -> bool;
+    #[link_name = "LMGetKbdType"]
+    fn lm_get_kbd_type_raw() -> u8;
+    #[link_name = "IsSecureEventInputEnabled"]
+    fn is_secure_event_input_enabled_raw() -> Boolean;
     pub fn CopySymbolicHotKeys(out: *mut CFArrayRef) -> i32;
+}
+
+// Typed wrappers under the framework names, so call sites read as the C API.
+#[allow(non_snake_case)]
+pub unsafe fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> bool {
+    unsafe { cf_equal_raw(a, b) != 0 }
+}
+#[allow(non_snake_case)]
+pub unsafe fn AXIsProcessTrusted() -> bool {
+    unsafe { ax_is_process_trusted_raw() != 0 }
+}
+#[allow(non_snake_case)]
+pub unsafe fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool {
+    unsafe { ax_is_process_trusted_with_options_raw(options) != 0 }
+}
+#[allow(non_snake_case)]
+pub unsafe fn AXValueGetValue(value: AXValueRef, value_type: u32, out: *mut core::ffi::c_void) -> bool {
+    unsafe { ax_value_get_value_raw(value, value_type, out) != 0 }
+}
+/// The C function returns `UInt8`; the upper bits of the register are not ours.
+#[allow(non_snake_case)]
+pub unsafe fn LMGetKbdType() -> u32 {
+    u32::from(unsafe { lm_get_kbd_type_raw() })
+}
+#[allow(non_snake_case)]
+pub unsafe fn IsSecureEventInputEnabled() -> bool {
+    unsafe { is_secure_event_input_enabled_raw() != 0 }
 }
 
 pub const K_UC_KEY_ACTION_DOWN: u16 = 0;
@@ -273,10 +313,10 @@ pub fn consts() -> &'static Consts {
         tis_languages: cf("TISPropertyInputSourceLanguages"),
         tis_select_capable: cf("TISPropertyInputSourceIsSelectCapable"),
         tis_keyboard_layout: cf("TISTypeKeyboardLayout"),
-        tis_changed: cf("AppleEnabledInputSourcesChangedNotification"),
-        hotkey_enabled: cf("HISymbolicHotKeyEnabled"),
-        hotkey_code: cf("HISymbolicHotKeyCode"),
-        hotkey_modifiers: cf("HISymbolicHotKeyModifiers"),
+        tis_changed: cf("com.apple.Carbon.TISNotifyEnabledKeyboardInputSourcesChanged"),
+        hotkey_enabled: cf("kHISymbolicHotKeyEnabled"),
+        hotkey_code: cf("kHISymbolicHotKeyCode"),
+        hotkey_modifiers: cf("kHISymbolicHotKeyModifiers"),
     })
 }
 
@@ -387,15 +427,26 @@ pub fn ax_characters(element: AXUIElementRef, range: CFRange) -> Option<Retained
         let mut value: CFTypeRef = std::ptr::null();
         let error = unsafe {
             AXUIElementCopyParameterizedAttributeValue(
-                element, consts().string_for_range, parameter, &mut value,
+                element,
+                consts().string_for_range,
+                parameter,
+                &mut value,
             )
         };
-        if error == K_AX_ERROR_PARAMETERIZED_ATTRIBUTE_UNSUPPORTED {
+        if matches!(
+            error,
+            K_AX_ERROR_PARAMETERIZED_ATTRIBUTE_UNSUPPORTED
+                | K_AX_ERROR_ATTRIBUTE_UNSUPPORTED
+                | K_AX_ERROR_NO_VALUE
+        ) {
             cf_release(value);
             value = std::ptr::null();
             unsafe {
                 AXUIElementCopyParameterizedAttributeValue(
-                    element, consts().attributed_for_range, parameter, &mut value,
+                    element,
+                    consts().attributed_for_range,
+                    parameter,
+                    &mut value,
                 );
             }
         }
@@ -415,7 +466,8 @@ pub fn ax_characters(element: AXUIElementRef, range: CFRange) -> Option<Retained
     // Some editors only expose the complete field value, even when they do
     // expose the selected range. Read the same range from that value.
     let value = cf_owned(ax_attribute(element, consts().value)?)?
-        .downcast::<NSString>().ok()?;
+        .downcast::<NSString>()
+        .ok()?;
     let end = start.checked_add(length)?;
     if end > value.length() {
         return None;

@@ -35,7 +35,12 @@ pub fn version_label() -> String {
 pub fn probe() {
     let mut layouts = layouts::Layouts::new();
     layouts.refresh();
-    println!("source={:?} other={:?} supports={}", layouts.source_id(), layouts.other_id(), layouts.supports_current_language());
+    println!(
+        "source={:?} other={:?} supports={}",
+        layouts.source_id(),
+        layouts.other_id(),
+        layouts.supports_current_language()
+    );
     // SAFETY: Carbon keyboard type query.
     let keyboard = unsafe { LMGetKbdType() };
     let map = layouts.character_map(keyboard).clone();
@@ -44,7 +49,11 @@ pub fn probe() {
     println!("session flags={:#x}", unsafe { CGEventSourceFlagsState(0) });
     println!("hid flags={:#x}", unsafe { CGEventSourceFlagsState(1) });
     println!("select_other={}", layouts.select_other());
-    println!("after: source={:?} other={:?}", layouts.source_id(), layouts.other_id());
+    println!(
+        "after: source={:?} other={:?}",
+        layouts.source_id(),
+        layouts.other_id()
+    );
 }
 
 fn walk(element: CFTypeRef, depth: usize, budget: &mut usize, out: &mut Vec<String>) {
@@ -106,16 +115,7 @@ pub fn probe_tree() {
         println!("no ax application");
         return;
     }
-    // SAFETY: enabling the manual accessibility tree on demand (Chromium/Qt).
-    unsafe {
-        let manual: *mut AnyObject = msg_send![objc2::class!(NSNumber), numberWithBool: true];
-        let attribute = ns_str("AXManualAccessibility");
-        AXUIElementSetAttributeValue(
-            application,
-            objc2::rc::Retained::as_ptr(&attribute) as CFStringRef,
-            manual as CFTypeRef,
-        );
-    }
+    request_tree(application);
     std::thread::sleep(std::time::Duration::from_millis(300));
     let mut budget = 80usize;
     let mut out = Vec::new();
@@ -129,6 +129,15 @@ pub fn probe_tree() {
         println!("{line}");
     }
     cf_release(application);
+}
+
+fn request_tree(application: AXUIElementRef) {
+    // SAFETY: both callers hold the application reference for this call.
+    unsafe {
+        let manual: *mut AnyObject = msg_send![objc2::class!(NSNumber), numberWithBool: true];
+        let attribute = ns_str("AXManualAccessibility");
+        AXUIElementSetAttributeValue(application, Retained::as_ptr(&attribute).cast(), manual.cast());
+    }
 }
 
 pub fn probe_ax() {
@@ -157,28 +166,34 @@ pub fn current_source() {
     println!("{:?}", layouts.source_id());
 }
 
-pub fn select_source(id: &str) {
-
+pub fn select_source(id: &str) -> bool {
     // SAFETY: enumerating installed input sources and selecting a match.
     unsafe {
         let list = TISCreateInputSourceList(std::ptr::null(), true);
         if list.is_null() {
-            return;
+            return false;
         }
+        let mut selected = false;
         let count = CFArrayGetCount(list);
         for index in 0..count {
             let source = CFArrayGetValueAtIndex(list, index);
             let property = TISGetInputSourceProperty(source, consts().tis_source_id);
             if let Some(value) = cf_string(property)
-                && value.to_string() == id {
-                    TISSelectInputSource(source);
-                    break;
-                }
+                && value.to_string() == id
+            {
+                selected = TISSelectInputSource(source) == 0;
+                break;
+            }
         }
         CFRelease(list);
+        if !selected {
+            return false;
+        }
     }
     std::thread::sleep(std::time::Duration::from_millis(300));
-    println!("selected {id}");
+    let mut layouts = layouts::Layouts::new();
+    layouts.refresh();
+    layouts.source_id().as_deref() == Some(id)
 }
 
 pub fn caps() {
@@ -240,11 +255,13 @@ pub fn run() -> i32 {
         keyboard: 0,
         last_key: 0.0,
         paused: defaults.boolForKey(&ns_str("paused")),
+        spelling_enabled: !defaults.boolForKey(&ns_str("disableSpellingSuggestions")),
         swallow_key_up: -1,
         prefix: false,
         status_item: None,
         menu: None,
         tap: std::ptr::null(),
+        tap_proxy: std::ptr::null(),
         tap_source: std::ptr::null(),
         timer: None,
         glossary_window: Default::default(),
@@ -263,13 +280,11 @@ pub fn run() -> i32 {
         let _: () = msg_send![ns_app, setDelegate: &*delegate];
     }
 
-
     // Status bar item.
     unsafe {
         let bar: *mut AnyObject = msg_send![class!(NSStatusBar), systemStatusBar];
         let item: Retained<AnyObject> = msg_send![bar, statusItemWithLength: -1.0f64];
-        let image: *mut AnyObject =
-            msg_send![class!(NSImage), imageNamed: &*ns_str("SwitchKeyTemplate")];
+        let image: *mut AnyObject = msg_send![class!(NSImage), imageNamed: &*ns_str("SwitchKeyTemplate")];
         if !image.is_null() {
             let _: () = msg_send![image, setTemplate: true];
             let button: *mut AnyObject = msg_send![&*item, button];
@@ -307,24 +322,27 @@ pub fn run() -> i32 {
                 object: std::ptr::null::<AnyObject>()
             ];
         }
-        let distributed: *mut AnyObject =
-            msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
-        let name = cf_string(consts().tis_changed).expect("input source notification");
-        let _: () = msg_send![
-            distributed,
-            addObserver: &*delegate,
-            selector: ui::selector("layoutsChanged:"),
-            name: name,
-            object: std::ptr::null::<AnyObject>()
-        ];
+        let distributed: *mut AnyObject = msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
+        // kTISNotifyEnabledKeyboardInputSourcesChanged, plus the name older
+        // system components still post for the same change.
+        let official = cf_string(consts().tis_changed).expect("input source notification");
+        let legacy = ns_str("AppleEnabledInputSourcesChangedNotification");
+        for name in [official, &*legacy] {
+            let _: () = msg_send![
+                distributed,
+                addObserver: &*delegate,
+                selector: ui::selector("layoutsChanged:"),
+                name: name,
+                object: std::ptr::null::<AnyObject>()
+            ];
+        }
     }
 
     let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
         with_app(App::tick);
     });
-    let timer = unsafe {
-        objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &block)
-    };
+    let timer =
+        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &block) };
     with_app(|state| {
         state.timer = Some(unsafe { Retained::cast_unchecked(timer) });
         if !state.paused {

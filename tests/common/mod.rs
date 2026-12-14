@@ -7,5 +7,6 @@ pub fn t(value: &str) -> Text {
 pub fn resources() -> macswitcher_core::vocabulary::WordLists {
     macswitcher_core::vocabulary::WordLists::load(|name, ext| {
         std::fs::read_to_string(format!("Resources/{name}.{ext}")).ok()
-    }).expect("bundled lexicons")
+    })
+    .expect("bundled lexicons")
 }

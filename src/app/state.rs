@@ -12,8 +12,8 @@ use macswitcher_core::phrase::{
 use macswitcher_core::text::{Change, Text};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{class, msg_send};
 use objc2::runtime::ProtocolObject;
+use objc2::{class, msg_send};
 use objc2_app_kit::NSPasteboardWriting;
 use objc2_foundation::{NSArray, NSString, NSUserDefaults};
 use std::cell::{OnceCell, RefCell};
@@ -97,11 +97,14 @@ pub struct App {
     pub keyboard: u32,
     pub last_key: f64,
     pub paused: bool,
+    pub spelling_enabled: bool,
     pub swallow_key_up: i32,
     pub prefix: bool,
     pub status_item: Option<Retained<AnyObject>>,
     pub menu: Option<Retained<AnyObject>>,
     pub tap: CGEventTapRef,
+    /// Set while the tap callback runs; replays then keep their typed order.
+    pub tap_proxy: CGEventTapProxy,
     pub tap_source: CFTypeRef,
     pub timer: Option<Retained<AnyObject>>,
     pub glossary_window: GlossaryWindow,
@@ -128,6 +131,23 @@ pub fn install(state: App) {
 }
 
 pub fn log(message: &str) {
+    // Never wait for filesystem I/O or an unbounded backlog inside the tap.
+    static LOG: std::sync::OnceLock<std::sync::mpsc::SyncSender<String>> = std::sync::OnceLock::new();
+    let sender = LOG.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(128);
+        let _ = std::thread::Builder::new()
+            .name("diagnostics".into())
+            .spawn(move || {
+                for line in receiver {
+                    write_log(&line);
+                }
+            });
+        sender
+    });
+    let _ = sender.try_send(format!("[{:.3}] {message}", monotonic()));
+}
+
+fn write_log(message: &str) {
     let Some(home) = std::env::var_os("HOME") else {
         return;
     };
@@ -139,7 +159,7 @@ pub fn log(message: &str) {
     }
     use std::io::Write;
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(file, "[{:.3}] {}", monotonic(), message);
+        let _ = writeln!(file, "{message}");
     }
 }
 
@@ -156,7 +176,7 @@ pub fn secure_input() -> bool {
 }
 
 impl App {
-    pub fn changes(&mut self, line: &[u16], prose: bool) -> Vec<Change> {
+    pub fn changes(&mut self, line: &[u16], strict: bool) -> Vec<Change> {
         if self.layouts.other_id().is_none() {
             return Vec::new();
         }
@@ -175,7 +195,10 @@ impl App {
             &self.typos,
             &|_, _| Rule::Unknown,
             &self.personal_words,
-            &|word| prose && self.morphology.known_english_form(word, &self.words),
+            // Second contour, in every app: asked only for readings the
+            // frequency lists do not know.
+            &|word| self.morphology.known_form(word, &self.words),
+            strict,
         )
     }
 
@@ -204,8 +227,7 @@ impl App {
         let frontmost = frontmost_pid();
         if frontmost == owner {
             self.layouts.refresh();
-            if self.layouts.source_id() == latin && self.layouts.other_id() == Some(original.clone())
-            {
+            if self.layouts.source_id() == latin && self.layouts.other_id() == Some(original.clone()) {
                 self.layouts.select_other();
             }
         }
@@ -309,4 +331,3 @@ pub fn load_glossary() -> Glossary {
     }
     result
 }
-

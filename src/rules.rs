@@ -1,6 +1,5 @@
 use crate::text::{
-    Edit, SPACE, Text, Token, all, english, equals, in_chars, lower, lower_char, russian, tokens,
-    upper_char,
+    Edit, SPACE, Text, Token, all, english, equals, in_chars, lower, lower_char, russian, tokens, upper_char,
 };
 
 pub fn glossary<'a>(
@@ -19,10 +18,7 @@ pub fn glossary<'a>(
                 break;
             }
             if next > index {
-                if line[list[next - 1].end()..word.start]
-                    .iter()
-                    .any(|&c| c != SPACE)
-                {
+                if line[list[next - 1].end()..word.start].iter().any(|&c| c != SPACE) {
                     break;
                 }
                 key.push(SPACE);
@@ -71,8 +67,7 @@ pub fn corrections<'a>(
             let source = &line[word.start..tail.end()];
             lookup(&lower(source)).map(|replacement| (last, source, replacement))
         });
-        let (last, source, existing) =
-            matching_rule.unwrap_or_else(|| (index, word.raw, Vec::new()));
+        let (last, source, existing) = matching_rule.unwrap_or_else(|| (index, word.raw, Vec::new()));
         let mut replacement = existing;
         if replacement.is_empty()
             && word.raw.len() > 2
@@ -146,8 +141,7 @@ pub fn punctuation(line: &[u16]) -> Vec<Edit<'_>> {
         let insert = next == Some(after)
             && follows
             && !initials
-            && (in_chars(mark, ",!?")
-                || (russian(lower_char(line[left - 1])) && in_chars(mark, ":;")));
+            && (in_chars(mark, ",!?") || (russian(lower_char(line[left - 1])) && in_chars(mark, ":;")));
         let collapse_to = next.filter(|&at| follows && at > after + 1);
         if left != index || insert || collapse_to.is_some() {
             let mut replacement = vec![mark];
@@ -180,9 +174,7 @@ fn short_predicate(word: &[u16]) -> bool {
 }
 
 pub fn clause_commas<'a>(line: &'a [u16], lemma: &dyn Fn(&[u16]) -> Option<Text>) -> Vec<Edit<'a>> {
-    if !line
-        .windows(3)
-        .any(|s| equals(s, "что") || equals(s, "как"))
+    if !line.windows(3).any(|s| equals(s, "что") || equals(s, "как"))
         && !line.windows(4).any(|s| equals(s, "и вс"))
     {
         return Vec::new();
@@ -257,16 +249,9 @@ pub fn clause_commas<'a>(line: &'a [u16], lemma: &dyn Fn(&[u16]) -> Option<Text>
             continue;
         };
         if base != verb.folded
-            && [
-                "думать",
-                "знать",
-                "сказать",
-                "считать",
-                "видеть",
-                "понимать",
-            ]
-            .iter()
-            .any(|word| equals(&base, word))
+            && ["думать", "знать", "сказать", "считать", "видеть", "понимать"]
+                .iter()
+                .any(|word| equals(&base, word))
         {
             comma_after(verb, that);
         }

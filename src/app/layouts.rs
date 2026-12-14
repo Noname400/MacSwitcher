@@ -2,10 +2,10 @@
 //! character map between them and physical key lookup.
 
 use crate::app::platform::*;
-use objc2::rc::Retained;
 use macswitcher_core::engine::Key;
 use macswitcher_core::phrase::CharMap;
 use macswitcher_core::text::Text;
+use objc2::rc::Retained;
 use std::collections::HashMap;
 
 pub struct Layouts {
@@ -84,11 +84,13 @@ impl Layouts {
     }
 
     pub fn source_id(&self) -> Option<String> {
-        self.source.and_then(|source| property_string(source, consts().tis_source_id))
+        self.source
+            .and_then(|source| property_string(source, consts().tis_source_id))
     }
 
     pub fn other_id(&self) -> Option<String> {
-        self.other.and_then(|source| property_string(source, consts().tis_source_id))
+        self.other
+            .and_then(|source| property_string(source, consts().tis_source_id))
     }
 
     pub fn supports_current_language(&self) -> bool {
@@ -132,9 +134,7 @@ impl Layouts {
 
         let filter = filter_dictionary();
         // SAFETY: the filter is a valid CFDictionary and the result is owned.
-        let list = unsafe {
-            TISCreateInputSourceList(Retained::as_ptr(&filter) as CFDictionaryRef, false)
-        };
+        let list = unsafe { TISCreateInputSourceList(Retained::as_ptr(&filter) as CFDictionaryRef, false) };
         if list.is_null() {
             return;
         }
@@ -212,6 +212,7 @@ impl Layouts {
     }
 
     pub fn select_for_character(&mut self, c: u16) -> bool {
+        self.refresh();
         let wanted = if (0x410..=0x44f).contains(&c) || c == 0x451 || c == 0x401 {
             "ru"
         } else {
@@ -223,16 +224,32 @@ impl Layouts {
     }
 
     pub fn select_other(&mut self) -> bool {
-        let Some(other) = self.other else {
+        let (Some(other), Some(target)) = (self.other, self.other_id()) else {
             return false;
         };
-        // SAFETY: the input source is alive and owned by us.
-        if unsafe { TISSelectInputSource(other) } != 0 {
-            return false;
+        let previous = self.source_id();
+        // Do not swap cached pointers on a successful request: the active
+        // source can still be the old one. Never override a third source.
+        for attempt in 0..2 {
+            if attempt != 0 && (self.source_id() != previous || self.other != Some(other)) {
+                break;
+            }
+            // SAFETY: `other` is still held by this Layouts instance.
+            let result = unsafe { TISSelectInputSource(other) };
+            self.refresh();
+            if self.source_id().as_ref() == Some(&target) {
+                return true;
+            }
+            if attempt == 0 && result == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                self.refresh();
+                if self.source_id().as_ref() == Some(&target) {
+                    return true;
+                }
+            }
         }
-        std::mem::swap(&mut self.source, &mut self.other);
-        self.map.clear();
-        true
+        crate::app::state::log("layout: source change not confirmed");
+        false
     }
 
     pub fn character_for_key(&self, key: u16, flags: u64, keyboard: u32, other: bool) -> u16 {

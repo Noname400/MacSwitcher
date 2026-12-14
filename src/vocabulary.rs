@@ -1,4 +1,5 @@
-use crate::text::{all, russian};
+use crate::text::{Text, all, russian};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 const DATA: &[u8] = include_bytes!("../Resources/russian.fst");
@@ -22,6 +23,18 @@ pub fn contains_russian(word: &[u16]) -> bool {
     String::from_utf16(word).is_ok_and(|word| dictionary.contains(word))
 }
 
+/// Position of a word in its frequency list, starting at 1. The bundled
+/// lists are sorted by use, so the rank is the weight of a reading.
+static RANKS: OnceLock<HashMap<Text, u32>> = OnceLock::new();
+
+/// Technical terms are rare in the subtitle corpora behind the lists but
+/// common for the people who type them.
+const TERM_RANK: u32 = 64;
+
+pub fn rank(word: &[u16]) -> Option<u32> {
+    RANKS.get()?.get(word).copied()
+}
+
 /// Resource names and parsing are shared by the bundled app and Cargo tests.
 #[derive(Default)]
 pub struct WordLists {
@@ -36,16 +49,24 @@ impl WordLists {
             return Err("invalid or empty russian.fst".into());
         }
         let mut data = Self::default();
+        let mut ranks: HashMap<Text, u32> = HashMap::new();
         for name in ["en", "ru", "developer", "tools"] {
             let contents = read(name, "txt").ok_or_else(|| format!("{name}.txt is missing"))?;
             if contents.trim().is_empty() {
                 return Err(format!("{name}.txt is empty"));
             }
-            for word in contents.split_whitespace() {
+            for (index, word) in contents.split_whitespace().enumerate() {
                 let text: crate::text::Text = word.encode_utf16().collect();
-                if name == "tools"
-                    || (name == "developer" && word.bytes().any(|b| b.is_ascii_alphabetic()))
-                {
+                let position = if name == "en" || name == "ru" {
+                    index as u32 + 1
+                } else {
+                    TERM_RANK
+                };
+                ranks
+                    .entry(text.clone())
+                    .and_modify(|rank| *rank = position.min(*rank))
+                    .or_insert(position);
+                if name == "tools" || (name == "developer" && word.bytes().any(|b| b.is_ascii_alphabetic())) {
                     data.tools.insert(text.clone());
                 }
                 data.words.insert(text);
@@ -64,15 +85,13 @@ impl WordLists {
                     .insert(from.encode_utf16().collect(), to.encode_utf16().collect())
                     .is_some()
             {
-                return Err(format!(
-                    "invalid or duplicate rule in typos.tsv line {}",
-                    i + 1
-                ));
+                return Err(format!("invalid or duplicate rule in typos.tsv line {}", i + 1));
             }
         }
         if data.typos.is_empty() {
             return Err("typos.tsv is empty".into());
         }
+        let _ = RANKS.set(ranks);
         Ok(data)
     }
 }

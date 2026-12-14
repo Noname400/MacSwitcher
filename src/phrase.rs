@@ -1,13 +1,12 @@
 use crate::layout;
 use crate::rules;
 pub use crate::text::{Change, EditKind, NPOS, Text};
-use crate::text::{SPACE, Token, in_chars, lower, tokens};
+use crate::text::{SPACE, lower, tokens};
 use std::collections::{BTreeMap, HashSet};
 
 pub type Dictionary = HashSet<Text>;
 pub type Replacements = BTreeMap<Text, Text>;
 pub type Glossary = BTreeMap<Text, Text>;
-pub type TopicMarkers = BTreeMap<Text, String>;
 pub type CharMap = std::collections::HashMap<u16, u16>;
 
 #[derive(Clone, Debug, Default)]
@@ -98,10 +97,6 @@ fn case_all(text: &[u16], test: fn(u16) -> bool) -> bool {
     !text.is_empty() && text.iter().all(|&c| test(c))
 }
 
-fn in_text(c: u16, chars: &[u16]) -> bool {
-    chars.contains(&c)
-}
-
 pub fn glossary_key(source: &[u16]) -> Text {
     let mut key = Text::new();
     let mut has_letter = false;
@@ -133,15 +128,12 @@ pub fn glossary_key(source: &[u16]) -> Text {
 }
 
 pub fn valid_glossary_target(target: &[u16]) -> bool {
-    if target.is_empty()
-        || target.len() > 256
-        || target[0] == SPACE
-        || target[target.len() - 1] == SPACE
-    {
+    if target.is_empty() || target.len() > 256 || target[0] == SPACE || target[target.len() - 1] == SPACE {
         return false;
     }
     String::from_utf16(target).is_ok_and(|text| {
-        text.chars().all(|c| !c.is_control() && c != '\u{2028}' && c != '\u{2029}')
+        text.chars()
+            .all(|c| !c.is_control() && c != '\u{2028}' && c != '\u{2029}')
     })
 }
 
@@ -155,26 +147,6 @@ pub fn glossary_words(entries: &Glossary) -> Dictionary {
         }
     }
     words
-}
-
-pub fn proof_with_glossary(
-    line: &[u16],
-    terms: &GlossaryMatches,
-    proof_plain: impl Fn(&[u16]) -> Text,
-) -> Text {
-    let mut cursor = 0;
-    let mut result = Text::new();
-    for edit in &terms.edits {
-        if edit.start > cursor {
-            result.extend_from_slice(&proof_plain(&line[cursor..edit.start]));
-        }
-        result.extend_from_slice(&edit.to);
-        cursor = edit.start + edit.from.len();
-    }
-    if cursor < line.len() {
-        result.extend_from_slice(&proof_plain(&line[cursor..]));
-    }
-    result
 }
 
 fn exclude_protected(layout: &mut Vec<Change>, terms: &GlossaryMatches) {
@@ -265,114 +237,6 @@ pub fn apply_changes(line: &[u16], changes: &[Change]) -> Text {
     result
 }
 
-pub fn detect_topic(line: &[u16], custom: &TopicMarkers) -> String {
-    let markers: &[(&str, &str)] = &[
-        ("git", "Git"),
-        ("github", "Git"),
-        ("gitlab", "Git"),
-        ("commit", "Git"),
-        ("коммит", "Git"),
-        ("rebase", "Git"),
-        ("tmux", "Terminal"),
-        ("zsh", "Terminal"),
-        ("bash", "Terminal"),
-        ("терминал", "Terminal"),
-        ("docker", "Docker"),
-        ("dockerfile", "Docker"),
-        ("compose", "Docker"),
-        ("докер", "Docker"),
-        ("deepseek", "ИИ"),
-        ("ollama", "ИИ"),
-        ("llm", "ИИ"),
-        ("ии", "ИИ"),
-    ];
-    let mut scores: BTreeMap<String, u32> = BTreeMap::new();
-    for word in tokens(line, true) {
-        if let Some(own) = custom.get(&word.folded) {
-            *scores.entry(own.clone()).or_default() += 1;
-            continue;
-        }
-        if let Some((_, topic)) = markers
-            .iter()
-            .find(|(marker, _)| crate::text::equals(&word.folded, marker))
-        {
-            *scores.entry((*topic).to_string()).or_default() += 1;
-        }
-    }
-    let mut high = 0;
-    let mut best = String::new();
-    for (topic, n) in scores {
-        if n > high {
-            high = n;
-            best = topic;
-        } else if n == high {
-            best.clear();
-        }
-    }
-    best
-}
-
-fn prose_letter(c: u16) -> bool {
-    ru(c) || en(c)
-}
-
-fn punctuate(line: &[u16]) -> Text {
-    let edits = punctuation_edits(line);
-    apply_changes(line, &edits)
-}
-
-pub fn rule_prefixes(rules: &Replacements) -> Dictionary {
-    let mut prefixes = Dictionary::new();
-    for key in rules.keys() {
-        let mut pos = key.iter().position(|&c| c == SPACE);
-        while let Some(at) = pos {
-            prefixes.insert(key[..at].to_vec());
-            pos = key[at + 1..]
-                .iter()
-                .position(|&c| c == SPACE)
-                .map(|next| at + 1 + next);
-        }
-    }
-    prefixes
-}
-
-pub fn pending_rule_start(line: &[u16], prefixes: &Dictionary) -> usize {
-    if prefixes.is_empty() || line.is_empty() || line[line.len() - 1] == SPACE {
-        return NPOS;
-    }
-    let list = tokens(line, false);
-    let from = if list.len() > 2 { list.len() - 2 } else { 0 };
-    for token in &list[from..] {
-        if !token.raw.is_empty() && prefixes.contains(&lower(&line[token.start..])) {
-            return token.start;
-        }
-    }
-    NPOS
-}
-
-pub fn valid_topic_marker(source: &[u16]) -> bool {
-    let s = lower(source);
-    if s.is_empty() || !prose_letter(s[0]) || s[s.len() - 1] == u16::from(b'-') {
-        return false;
-    }
-    s.iter()
-        .all(|&c| prose_letter(c) || (0x30..=0x39).contains(&c) || c == u16::from(b'-'))
-}
-
-pub fn valid_rule_source(s: &[u16]) -> bool {
-    let list = tokens(s, false);
-    if s.is_empty()
-        || list.is_empty()
-        || list.len() > 3
-        || list[0].start != 0
-        || list[list.len() - 1].start + list[list.len() - 1].raw.len() != s.len()
-    {
-        return false;
-    }
-    list.iter()
-        .all(|token| case_all(&token.folded, ru) || case_all(&token.folded, en))
-}
-
 pub fn layout_changes(
     line: &[u16],
     map: &CharMap,
@@ -382,9 +246,11 @@ pub fn layout_changes(
     rule: &dyn Fn(&[u16], &[u16]) -> crate::layout::Rule,
     personal: &Dictionary,
 ) -> Vec<Change> {
-    layout_changes_with_forms(line, map, words, tools, typos, rule, personal, &|_| false)
+    layout_changes_with_forms(line, map, words, tools, typos, rule, personal, &|_| false, false)
 }
 
+// One argument per dictionary: the caller owns each and they differ per app.
+#[allow(clippy::too_many_arguments)]
 pub fn layout_changes_with_forms(
     line: &[u16],
     map: &CharMap,
@@ -394,6 +260,7 @@ pub fn layout_changes_with_forms(
     rule: &dyn Fn(&[u16], &[u16]) -> crate::layout::Rule,
     personal: &Dictionary,
     extra_form: &dyn Fn(&[u16]) -> bool,
+    strict: bool,
 ) -> Vec<Change> {
     layout::changes(
         line,
@@ -406,6 +273,7 @@ pub fn layout_changes_with_forms(
             layout::Dictionary::Forms => extra_form(word),
         },
         rule,
+        strict,
     )
     .into_iter()
     .map(|edit| edit.own(EditKind::Layout))
@@ -442,7 +310,7 @@ pub fn correction_edits(
     line: &[u16],
     rules: &Replacements,
     tools: &Dictionary,
-    guess: Option<&dyn Fn(&[u16]) -> Text>,
+    guess: Option<&SpellingGuess<'_>>,
 ) -> Vec<Change> {
     rules::corrections(
         line,
@@ -467,43 +335,6 @@ pub fn punctuation_edits(line: &[u16]) -> Vec<Change> {
         .into_iter()
         .map(|edit| edit.own(EditKind::Correction))
         .collect()
-}
-
-pub fn known_corrections(line: &[u16], rules: &Replacements) -> Vec<Change> {
-    let marks = punctuation_edits(line);
-    let words = correction_edits(line, rules, &Dictionary::new(), None);
-    if marks.is_empty() {
-        words
-    } else {
-        combine_changes(
-            marks,
-            &GlossaryMatches {
-                edits: words,
-                pending: NPOS,
-            },
-        )
-    }
-}
-
-pub fn agent_prompt_allows(line: &[u16], start: usize, edits: &[Change]) -> bool {
-    let mut first = NPOS;
-    for edit in edits {
-        if edit.kind == EditKind::Glossary {
-            return true;
-        }
-        if edit.kind == EditKind::Layout {
-            first = first.min(edit.start);
-        }
-    }
-    if first > line.len() || first < start {
-        return false;
-    }
-    // A normal shell command may use the same prompt glyph. In agent mode
-    // only start after whitespace or preceding Russian prose.
-    let leading = lower(&line[start..first]);
-    leading
-        .iter()
-        .all(|&c| ru(c) || in_text(c, &" .,!?—".encode_utf16().collect::<Vec<_>>()))
 }
 
 pub type SpellingGuess<'a> = dyn Fn(&[u16]) -> Text + 'a;
@@ -567,9 +398,7 @@ pub fn plan_input(
     let (marks, guess) = match style {
         InputStyle::Literal => (Vec::new(), None),
         InputStyle::Spelling(guess) => (Vec::new(), Some(guess)),
-        InputStyle::Prose {
-            preceding, guess, ..
-        } => {
+        InputStyle::Prose { preceding, guess, .. } => {
             let context = [preceding, &decoded].concat();
             let mut marks = punctuation_edits(&context);
             marks.retain(|mark| mark.start >= preceding.len());
@@ -592,15 +421,13 @@ pub fn plan_input(
     } else {
         match_glossary(words, glossary, typing)
     };
+    let guess = guess.filter(|_| !crate::spelling::command_line(words));
     terms.edits = combine_changes(
         correction_edits(words, spelling, &Dictionary::new(), guess),
         &terms,
     );
     let mut preceding_commas = Vec::new();
-    if let InputStyle::Prose {
-        preceding, lemma, ..
-    } = style
-    {
+    if let InputStyle::Prose { preceding, lemma, .. } = style {
         // Check the corrected words, including recent context preceding a glossary
         // replacement. Only edit a gap that also exists in the original input.
         let corrected = apply_changes(words, &terms.edits);
@@ -644,144 +471,7 @@ pub fn plan_input(
     }
 }
 
-/// Restrict native lookups on hypothetical spellings to plausible inflections
-/// of a bundled English word. The macOS lemmatizer confirms the actual form.
-fn plausible_inflection(word: &[u16], words: &Dictionary) -> bool {
-    for suffix in ["s", "es", "ies", "ed", "ing", "er", "est"] {
-        if word.len() <= suffix.len() + 2
-            || !word[word.len() - suffix.len()..]
-                .iter()
-                .copied()
-                .eq(suffix.encode_utf16())
-        {
-            continue;
-        }
-        let stem = &word[..word.len() - suffix.len()];
-        if words.contains(stem) {
-            return true;
-        }
-        if suffix == "ies" || stem.ends_with(&[b'i' as u16]) {
-            let mut base = if suffix == "ies" {
-                stem
-            } else {
-                &stem[..stem.len() - 1]
-            }
-            .to_vec();
-            base.push(b'y' as u16);
-            if words.contains(&base) {
-                return true;
-            }
-        }
-        let mut base = stem.to_vec();
-        base.push(b'e' as u16);
-        if words.contains(&base)
-            || (stem[stem.len() - 1] == stem[stem.len() - 2]
-                && words.contains(&stem[..stem.len() - 1]))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-pub fn spelling_suggestion(
-    word: &[u16],
-    words: &Dictionary,
-    lemma: &dyn Fn(&[u16]) -> Option<Text>,
-) -> Text {
-    let mut candidate = lower(word);
-    let latin = case_all(&candidate, en);
-    let known = |text: &[u16]| words.contains(text) || crate::vocabulary::contains_russian(text);
-    if !(5..=24).contains(&candidate.len())
-        || (!latin && !case_all(&candidate, ru))
-        || known(&candidate)
-    {
-        return Text::new();
-    }
-
-    let mut found = None;
-    let mut consider = |form: &[u16]| {
-        if known(form)
-            || (latin
-                && plausible_inflection(form, words)
-                && lemma(form).is_some_and(|base| base != form && words.contains(&base)))
-        {
-            if found.as_deref().is_some_and(|previous| previous != form) {
-                return false;
-            }
-            found = Some(form.to_vec());
-        }
-        true
-    };
-    for i in 1..candidate.len() {
-        if candidate[i - 1] == candidate[i] {
-            // Removing any one letter from the same run gives the same word.
-            if i == 1 || candidate[i - 2] != candidate[i] {
-                let mut shorter = candidate.clone();
-                shorter.remove(i);
-                if !consider(&shorter) {
-                    return Text::new();
-                }
-            }
-        } else {
-            candidate.swap(i - 1, i);
-            if !consider(&candidate) {
-                return Text::new();
-            }
-            candidate.swap(i - 1, i);
-        }
-    }
-    // A real inflected word or proper name can be absent from the bundled lists.
-    match found {
-        Some(replacement) if lemma(&candidate).is_none() => replacement,
-        _ => Text::new(),
-    }
-}
-
-pub fn plan_phrase(
-    line: &[u16],
-    mut layout: Vec<Change>,
-    glossary: &Glossary,
-    rules: &Replacements,
-    pending_rule: usize,
-    typing: bool,
-) -> PhrasePlan {
-    let mut terms = match_glossary(line, glossary, typing);
-    // Protect literal rules before decoding. Punctuation must wait because
-    // characters like the comma key can be letters in the other layout.
-    if !terms
-        .edits
-        .iter()
-        .any(|change| change.end() > pending_rule)
-    {
-        terms.pending = terms.pending.min(pending_rule);
-    }
-    let corrections = combine_changes(correction_edits(line, rules, &Dictionary::new(), None), &terms);
-    terms.edits = corrections;
-    exclude_protected(&mut layout, &terms);
-    if layout.is_empty() {
-        let combined = combine_changes(punctuation_edits(line), &terms);
-        terms.edits = combined;
-        return PhrasePlan {
-            layout,
-            terms,
-            ..Default::default()
-        };
-    }
-
-    // Layout maps one UTF-16 unit per key, so edits still use original offsets.
-    let decoded_line = apply_changes(line, &layout);
-    let mut decoded = match_glossary(&decoded_line, glossary, typing);
-    decoded.pending = decoded.pending.min(terms.pending);
-    let combined = combine_changes(known_corrections(&decoded_line, rules), &decoded);
-    decoded.edits = combined;
-    keep_original_ranges(line, &layout, &mut decoded.edits);
-    PhrasePlan {
-        layout,
-        terms: decoded,
-        ..Default::default()
-    }
-}
+pub use crate::spelling::spelling_suggestion;
 
 fn keep_original_ranges(line: &[u16], layout: &[Change], edits: &mut [Change]) {
     for entry in edits {
@@ -795,215 +485,4 @@ fn keep_original_ranges(line: &[u16], layout: &[Change], edits: &mut [Change]) {
         entry.rule_from = last.from.clone();
         entry.rule_to = last.to.clone();
     }
-}
-
-pub fn proofread(
-    line: &[u16],
-    rules: &Replacements,
-    guess: &dyn Fn(&[u16]) -> Text,
-    tools: &Dictionary,
-) -> Text {
-    let spaced = punctuate(line);
-    let corrections = correction_edits(&spaced, rules, tools, Some(guess));
-    punctuate(&apply_changes(&spaced, &corrections))
-}
-
-pub fn check_grammar_runs(
-    line: &[u16],
-    tools: &Dictionary,
-    check: &dyn Fn(&[u16], bool) -> Text,
-) -> Text {
-    let list = tokens(line, false);
-    let mut edits: Vec<Change> = Vec::new();
-    let (mut start, mut end, mut count) = (0, 0, 0);
-    let mut is_english = false;
-    let flush = |edits: &mut Vec<Change>, start: usize, end: usize, count: usize, english: bool| {
-        if count >= 2 {
-            let old = line[start..end].to_vec();
-            let corrected = check(&old, english);
-            if !corrected.is_empty() && corrected != old {
-                let mut change = Change::new(start, old, corrected, EditKind::Correction);
-                change.rule_from = Text::new();
-                change.rule_to = Text::new();
-                edits.push(change);
-            }
-        }
-    };
-    for token in &list {
-        let latin = case_all(&token.folded, en);
-        let contiguous = token.raw.get(1..) == token.folded.get(1..);
-        if (!latin && !case_all(&token.folded, ru))
-            || !contiguous
-            || tools.contains(&token.folded)
-        {
-            flush(&mut edits, start, end, count, is_english);
-            count = 0;
-            continue;
-        }
-        let separator_ok = count == 0
-            || (latin == is_english
-                && !line[end..token.start]
-                    .iter()
-                    .any(|&c| !in_chars(c, " ,.!?:;—-")));
-        if !separator_ok {
-            flush(&mut edits, start, end, count, is_english);
-            count = 0;
-        }
-        if count == 0 {
-            start = token.start;
-            is_english = latin;
-        }
-        end = token.start + token.raw.len();
-        count += 1;
-    }
-    flush(&mut edits, start, end, count, is_english);
-    apply_changes(line, &edits)
-}
-
-fn similar_spelling(a: &[u16], b: &[u16]) -> bool {
-    if a.len() > 64 || b.len() > 64 || a.len() < 3 || b.len() < 2 {
-        return false;
-    }
-    let limit = if a.len() >= 7 { 2 } else { 1 };
-    if a.len() > b.len() + limit || b.len() > a.len() + limit {
-        return false;
-    }
-    let m = b.len();
-    let mut previous: Vec<usize> = (0..=m).collect();
-    let mut row = vec![0usize; m + 1];
-    let mut older = vec![0usize; m + 1];
-    for i in 1..=a.len() {
-        row[0] = i;
-        for j in 1..=m {
-            row[j] = (previous[j] + 1)
-                .min(row[j - 1] + 1)
-                .min(previous[j - 1] + usize::from(a[i - 1] != b[j - 1]));
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                row[j] = row[j].min(older[j - 2] + 1);
-            }
-        }
-        std::mem::swap(&mut older, &mut previous);
-        std::mem::swap(&mut previous, &mut row);
-    }
-    previous[m] <= limit
-}
-
-fn save_gap(
-    a: &[Token<'_>],
-    b: &[Token<'_>],
-    source: &[u16],
-    result: &[u16],
-    learned: &mut Replacements,
-    i: usize,
-    j: usize,
-    from: usize,
-    to: usize,
-) {
-    if i - from != j - to {
-        return;
-    }
-    for n in 0..(i - from) {
-        let old = &a[from + n];
-        let chosen = &b[to + n];
-        if ((case_all(&old.folded, ru) && case_all(&chosen.folded, ru))
-            || (case_all(&old.folded, en) && case_all(&chosen.folded, en)))
-            && old.folded != chosen.folded
-            && similar_spelling(&old.folded, &chosen.folded)
-        {
-            learned.insert(old.folded.clone(), chosen.raw.to_vec());
-        }
-    }
-    let _ = (source, result);
-}
-
-pub fn learn_corrections(source: &[u16], result: &[u16]) -> Replacements {
-    // Match unchanged words to isolate approved edits, even if another sentence was rewritten.
-    let a = tokens(source, false);
-    let b = tokens(result, false);
-    let (n, m) = (a.len(), b.len());
-    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if !a[i].raw.is_empty() && a[i].folded == b[j].folded {
-                1 + lcs[i + 1][j + 1]
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
-    }
-    let mut learned = Replacements::new();
-    let (mut i, mut j, mut from, mut to) = (0, 0, 0, 0);
-    while i < n && j < m {
-        if !a[i].raw.is_empty() && a[i].folded == b[j].folded {
-            save_gap(&a, &b, source, result, &mut learned, i, j, from, to);
-            if (case_all(&a[i].folded, en) || case_all(&a[i].folded, ru))
-                && a[i].raw != b[j].raw
-            {
-                learned.insert(a[i].folded.clone(), b[j].raw.to_vec());
-            }
-            // Learn a local punctuation choice when the same neighboring words were approved.
-            if i > 0
-                && j > 0
-                && i == from
-                && j == to
-                && case_all(&a[i - 1].folded, prose_letter)
-                && case_all(&a[i].folded, prose_letter)
-            {
-                let old_end = a[i - 1].start + a[i - 1].raw.len();
-                let new_end = b[j - 1].start + b[j - 1].raw.len();
-                let old_gap = &source[old_end..a[i].start];
-                let new_gap = &result[new_end..b[j].start];
-                let plain = !old_gap.iter().any(|&c| !in_chars(c, " ,;:—-"));
-                let allowed = new_gap == u16vec(" ")
-                    || new_gap == u16vec(", ")
-                    || new_gap == u16vec(" — ")
-                    || new_gap == u16vec("; ")
-                    || new_gap == u16vec(": ");
-                if old_gap != new_gap && plain && allowed {
-                    let mut key = a[i - 1].folded.clone();
-                    key.extend_from_slice(old_gap);
-                    key.extend_from_slice(&a[i].folded);
-                    let mut value = b[j - 1].raw.to_vec();
-                    value.extend_from_slice(new_gap);
-                    value.extend_from_slice(b[j].raw);
-                    learned.insert(key, value);
-                }
-            }
-            i += 1;
-            j += 1;
-            from = i;
-            to = j;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    save_gap(&a, &b, source, result, &mut learned, n, m, from, to);
-    learned
-}
-
-fn u16vec(value: &str) -> Text {
-    value.encode_utf16().collect()
-}
-
-pub fn preserves_numbers(before: &[u16], after: &[u16]) -> bool {
-    fn numbers(s: &[u16]) -> Vec<Text> {
-        let mut values = Vec::new();
-        let mut i = 0;
-        while i < s.len() {
-            if !(0x30..=0x39).contains(&s[i]) {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            i += 1;
-            while i < s.len() && (0x30..=0x39).contains(&s[i]) {
-                i += 1;
-            }
-            values.push(s[start..i].to_vec());
-        }
-        values
-    }
-    numbers(before) == numbers(after)
 }

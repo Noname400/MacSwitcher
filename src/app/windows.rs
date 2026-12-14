@@ -127,13 +127,7 @@ fn glossary_reload(selecting: Option<&[u16]>) {
     let Some((table, row)) = with_app(|state| {
         let table = state.glossary_window.table.clone()?;
         state.glossary_window.keys = state.glossary.keys().cloned().collect();
-        let row = selecting.and_then(|key| {
-            state
-                .glossary_window
-                .keys
-                .iter()
-                .position(|value| *value == key)
-        });
+        let row = selecting.and_then(|key| state.glossary_window.keys.iter().position(|value| *value == key));
         Some((table, row))
     })
     .flatten() else {

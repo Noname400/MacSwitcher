@@ -26,7 +26,8 @@ impl Morphology {
         unsafe {
             let scheme = NLTagSchemeLemma;
             let available = |language: &NSString| {
-                let schemes: Retained<NSArray<NSString>> = msg_send![class!(NLTagger), availableTagSchemesForUnit: 0isize, language: language];
+                let schemes: Retained<NSArray<NSString>> =
+                    msg_send![class!(NLTagger), availableTagSchemesForUnit: 0isize, language: language];
                 schemes.containsObject(scheme)
             };
             let schemes = NSArray::from_slice(&[scheme]);
@@ -59,8 +60,7 @@ impl Morphology {
             };
             let value = ns_str(&String::from_utf16(word).ok()?);
             let _: () = msg_send![&*self.tagger, setString: &*value];
-            let _: () =
-                msg_send![&*self.tagger, setLanguage: lang, range: NSRange::new(0, word.len())];
+            let _: () = msg_send![&*self.tagger, setLanguage: lang, range: NSRange::new(0, word.len())];
             let lemma: Option<Retained<NSString>> = msg_send![&*self.tagger, tagAtIndex: 0usize,
                 unit: 0isize, scheme: NLTagSchemeLemma, tokenRange: std::ptr::null_mut::<NSRange>()];
             let _: () = msg_send![&*self.tagger, setString: std::ptr::null::<NSString>()];
@@ -68,9 +68,9 @@ impl Morphology {
         }
     }
 
-    pub fn known_english_form(&self, word: &[u16], words: &Dictionary) -> bool {
+    /// An inflected English or Russian form whose base word is in the lists.
+    pub fn known_form(&self, word: &[u16], words: &Dictionary) -> bool {
         word.len() >= 5
-            && all(word, english)
             && self
                 .lemma(word)
                 .is_some_and(|lemma| lemma != word && words.contains(&lemma))
@@ -89,13 +89,61 @@ mod tests {
         s.encode_utf16().collect()
     }
 
+    /// Second contour: a form missing from the frequency lists is accepted
+    /// once the system lemmatizer finds its base word there.
+    #[test]
+    fn second_contour_confirms_rare_forms_in_both_languages() {
+        let morphology = Morphology::new();
+        let data =
+            WordLists::load(|name, ext| std::fs::read_to_string(format!("Resources/{name}.{ext}")).ok())
+                .unwrap();
+        println!(
+            "models: english={} russian={}",
+            morphology.english, morphology.russian
+        );
+        for (language, available, forms) in [
+            (
+                "english",
+                morphology.english,
+                ["repositories", "debugged", "refactoring"],
+            ),
+            (
+                "russian",
+                morphology.russian,
+                ["работавшими", "переключившись", "закоммитил"],
+            ),
+        ] {
+            for form in forms {
+                let word = t(form);
+                println!(
+                    "{language} {form}: listed={} lemma={:?} known_form={}",
+                    data.words.contains(&word),
+                    morphology.lemma(&word).map(|l| String::from_utf16_lossy(&l)),
+                    morphology.known_form(&word, &data.words)
+                );
+            }
+            if !available {
+                continue;
+            }
+            let word = t(forms[0]);
+            assert!(
+                data.words.contains(&word) || morphology.known_form(&word, &data.words),
+                "{language}: {}",
+                forms[0]
+            );
+        }
+        // A real word is never "confirmed" from gibberish.
+        for junk in ["ghbdtn", "руддщ", "куззщышещкшуы", "hfcgjpyfkjv"] {
+            assert!(!morphology.known_form(&t(junk), &data.words), "{junk}");
+        }
+    }
+
     #[test]
     fn native_models_and_live_planner() {
         let morphology = Morphology::new();
-        let data = WordLists::load(|name, ext| {
-            std::fs::read_to_string(format!("Resources/{name}.{ext}")).ok()
-        })
-        .unwrap();
+        let data =
+            WordLists::load(|name, ext| std::fs::read_to_string(format!("Resources/{name}.{ext}")).ok())
+                .unwrap();
         let lemma = |word: &[u16]| morphology.lemma(word);
         let guess = |word: &[u16]| spelling_suggestion(word, &data.words, &lemma);
         let correct = |s: &str| {
@@ -112,11 +160,7 @@ mod tests {
                 },
                 true,
             );
-            String::from_utf16(&apply_changes(
-                &line,
-                &combine_changes(plan.layout, &plan.terms),
-            ))
-            .unwrap()
+            String::from_utf16(&apply_changes(&line, &combine_changes(plan.layout, &plan.terms))).unwrap()
         };
         if morphology.english {
             for (word, base) in [
@@ -126,7 +170,7 @@ mod tests {
             ] {
                 assert_eq!(lemma(&t(word)), Some(t(base)), "{word}");
             }
-            assert!(morphology.known_english_form(&t("repositories"), &data.words));
+            assert!(morphology.known_form(&t("repositories"), &data.words));
             assert_eq!(correct("repositoreis"), "repositories");
         }
         if morphology.russian {
@@ -135,13 +179,28 @@ mod tests {
             assert_eq!(correct("я дулал что он прав"), "я думал, что он прав");
         }
         for (input, expected) in [
+            ("Коректировку нужно провреить", "Корректировку нужно проверить"),
+            ("програма не работатет", "программа не работает"),
+            ("привт", "привет"),
+            ("хочю зделать", "хочу сделать"),
+            ("запускаеться", "запускается"),
+            ("commmit", "commit"),
+            ("exampel", "example"),
+            ("exmple", "example"),
+            (
+                "/привт --привт test_id `commmit`",
+                "/привт --привт test_id `commmit`",
+            ),
             ("Проблеммами", "Проблемами"),
             ("рабоат долее", "работа долее"),
             ("Превет,мир !", "Привет, мир!"),
             ("hello,wrold!", "hello, world!"),
             ("recieved", "received"),
             ("я знаю что-то", "я знаю что-то"),
-            ("посмотри как сделан kit и всеже что тоидет не так", "посмотри, как сделан kit, и всё же что-то идёт не так"),
+            (
+                "посмотри как сделан kit и всеже что тоидет не так",
+                "посмотри, как сделан kit, и всё же что-то идёт не так",
+            ),
         ] {
             assert_eq!(correct(input), expected, "{input}");
         }
@@ -155,17 +214,16 @@ mod tests {
             vocabulary::contains_russian,
         };
         let morphology = Morphology::new();
-        let data = WordLists::load(|name, ext| {
-            std::fs::read_to_string(format!("Resources/{name}.{ext}")).ok()
-        })
-        .unwrap();
+        let data =
+            WordLists::load(|name, ext| std::fs::read_to_string(format!("Resources/{name}.{ext}")).ok())
+                .unwrap();
         for word in "шьёт щук вёл ёлки съёмками работавшими преподавателями ребёнком детьми шедший бегущая долее проблемами пишешь долгосрочными настройками".split_whitespace() {
             assert!(contains_russian(&t(word)), "{word}");
         }
         if !morphology.english {
             return;
         }
-        let form = |w: &[u16]| morphology.known_english_form(w, &data.words);
+        let form = |w: &[u16]| morphology.known_form(w, &data.words);
         for word in "children went mice written wolves running indices repositories debugged deployments reconfigured troubleshooting transpositions studies working feet".split_whitespace() {
             assert!(data.words.contains(&t(word)) || form(&t(word)), "{word}");
         }
@@ -188,29 +246,25 @@ mod tests {
                 &|_, _| Rule::Unknown,
                 &Default::default(),
                 &form,
+                false,
             )
         };
-        assert!(convert(&wrong).is_empty());
+        // The lemmatizer confirms the form, so it no longer needs a neighbour.
+        assert_eq!(apply_changes(&wrong, &convert(&wrong)), t("repositories"));
         let phrase = [t("these "), wrong].concat();
-        assert_eq!(
-            apply_changes(&phrase, &convert(&phrase)),
-            t("these repositories")
-        );
+        assert_eq!(apply_changes(&phrase, &convert(&phrase)), t("these repositories"));
     }
 
     #[test]
     #[ignore = "release planner benchmark, run with --ignored --nocapture"]
     fn planner_latency() {
         use macswitcher_core::layout::Rule;
-        use macswitcher_core::phrase::{
-            CharMap, Glossary, glossary_words, layout_changes_with_forms,
-        };
+        use macswitcher_core::phrase::{CharMap, Glossary, glossary_words, layout_changes_with_forms};
         use std::{hint::black_box, time::Instant};
 
-        let data = WordLists::load(|name, ext| {
-            std::fs::read_to_string(format!("Resources/{name}.{ext}")).ok()
-        })
-        .unwrap();
+        let data =
+            WordLists::load(|name, ext| std::fs::read_to_string(format!("Resources/{name}.{ext}")).ok())
+                .unwrap();
         let morphology = Morphology::new();
         let lemma = |w: &[u16]| morphology.lemma(w);
         let guess = |w: &[u16]| spelling_suggestion(w, &data.words, &lemma);
@@ -228,6 +282,7 @@ mod tests {
         for (label, sample, prose) in [
             ("prose", "я дулал что он написал hello,wrold", true),
             ("long prose", long.trim_end(), true),
+            ("spelling", "коректировку нужно провреить exmple", true),
             ("terminal", "начинаем проверку пуш", false),
         ] {
             let input: Text = sample.encode_utf16().take(256).collect();
@@ -243,7 +298,8 @@ mod tests {
                         &data.typos,
                         &|_, _| Rule::Unknown,
                         &personal,
-                        &|w| prose && morphology.known_english_form(w, &data.words),
+                        &|w| morphology.known_form(w, &data.words),
+                        !prose,
                     );
                     let style = if prose {
                         InputStyle::Prose {

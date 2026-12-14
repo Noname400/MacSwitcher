@@ -39,11 +39,6 @@ define_class!(
             with_app(App::layouts_changed);
         }
 
-        #[unsafe(method(tick:))]
-        fn tick(&self, _timer: &AnyObject) {
-            with_app(App::tick);
-        }
-
         #[unsafe(method(requestAccess:))]
         fn request_access(&self, sender: *mut AnyObject) {
             let sender = unsafe { sender.as_ref() };
@@ -74,6 +69,11 @@ define_class!(
         fn open_glossary(&self, _sender: &AnyObject) {
             with_app(App::reset);
             windows::open_glossary(self);
+        }
+
+        #[unsafe(method(toggleSpelling:))]
+        fn toggle_spelling(&self, _sender: &AnyObject) {
+            with_app(App::toggle_spelling);
         }
 
         #[unsafe(method(togglePause:))]

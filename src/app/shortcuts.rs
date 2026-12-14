@@ -2,14 +2,14 @@
 //! a new combination and detecting conflicts with the system.
 
 use crate::app::platform::*;
-use crate::app::{ui, layouts};
-use macswitcher_core::shortcuts::Chord;
+use crate::app::{layouts, ui};
 use block2::RcBlock;
+use macswitcher_core::shortcuts::Chord;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_app_kit::{NSEvent, NSEventMask};
-use objc2_foundation::{NSDictionary, NSUserDefaults, NSString};
+use objc2_foundation::{NSDictionary, NSString, NSUserDefaults};
 use std::cell::Cell;
 use std::ffi::c_void;
 
@@ -36,8 +36,8 @@ pub const NO_PREFIX: Chord = Chord {
 };
 
 const FUNCTION_KEYS: [u16; 20] = [
-    0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F, 0x69, 0x6B, 0x71,
-    0x6A, 0x40, 0x4F, 0x50, 0x5A,
+    0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F, 0x69, 0x6B, 0x71, 0x6A, 0x40,
+    0x4F, 0x50, 0x5A,
 ];
 
 pub fn function_key(code: u16) -> u32 {
@@ -108,7 +108,8 @@ fn load(key: &str, fallback: Chord) -> Chord {
 fn save(key: &str, chord: Chord) {
     use objc2_foundation::NSMutableDictionary;
     let dictionary: Retained<NSMutableDictionary<NSString, AnyObject>> = NSMutableDictionary::new();
-    let code: Retained<AnyObject> = unsafe { msg_send![class!(NSNumber), numberWithUnsignedShort: chord.code] };
+    let code: Retained<AnyObject> =
+        unsafe { msg_send![class!(NSNumber), numberWithUnsignedShort: chord.code] };
     let modifiers: Retained<AnyObject> =
         unsafe { msg_send![class!(NSNumber), numberWithUnsignedLongLong: chord.modifiers] };
     unsafe {
@@ -149,8 +150,7 @@ fn conflict(correction: Chord, extra: Option<Chord>, key: Chord) -> Option<&'sta
             let enabled: bool = msg_send![workspace, voiceOverEnabled];
             enabled
         } else {
-            let responds: bool =
-                msg_send![workspace, respondsToSelector: objc2::sel!(isVoiceOverEnabled)];
+            let responds: bool = msg_send![workspace, respondsToSelector: objc2::sel!(isVoiceOverEnabled)];
             if responds {
                 let enabled: bool = msg_send![workspace, isVoiceOverEnabled];
                 enabled
@@ -168,8 +168,7 @@ fn conflict(correction: Chord, extra: Option<Chord>, key: Chord) -> Option<&'sta
     if (key.modifiers == CMD || key.modifiers == (CMD | SHIFT))
         && matches!(
             key.code,
-            0x00 | 0x08 | 0x09 | 0x07 | 0x06 | 0x0C | 0x0D | 0x04 | 0x2E | 0x01 | 0x03 | 0x2D
-                | 0x1F | 0x23
+            0x00 | 0x08 | 0x09 | 0x07 | 0x06 | 0x0C | 0x0D | 0x04 | 0x2E | 0x01 | 0x03 | 0x2D | 0x1F | 0x23
         )
     {
         return Some("Это стандартная команда приложения macOS.");
@@ -275,13 +274,11 @@ impl Shortcuts {
             },
         );
 
-        let selected = std::rc::Rc::new(Cell::new(
-            if prefix {
-                self.extra.unwrap_or(NO_PREFIX)
-            } else {
-                self.correction
-            },
-        ));
+        let selected = std::rc::Rc::new(Cell::new(if prefix {
+            self.extra.unwrap_or(NO_PREFIX)
+        } else {
+            self.correction
+        }));
         let correction = self.correction;
         let extra = self.extra;
         let window: *mut AnyObject = unsafe { msg_send![&*alert, window] };
@@ -332,9 +329,8 @@ impl Shortcuts {
             std::ptr::null_mut()
         });
         ui::activate_ignoring_other_apps();
-        let response = unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
-        };
+        let response =
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block) };
         let modal = ui::run_alert(&alert);
         if let Some(monitor) = response {
             unsafe { NSEvent::removeMonitor(&monitor) };
@@ -358,10 +354,5 @@ impl Shortcuts {
 
 fn load_optional(key: &str) -> Option<Chord> {
     let chord = load(key, NO_PREFIX);
-    if chord == NO_PREFIX {
-        None
-    } else {
-        Some(chord)
-    }
+    if chord == NO_PREFIX { None } else { Some(chord) }
 }
-

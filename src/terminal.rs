@@ -10,9 +10,18 @@ pub fn can_retype_glossary_word(line: &[u16], typed: &[u16], edits: &[Change]) -
         && edit.end() == line.len()
         && line.get(edit.start..).is_some_and(|suffix| suffix == typed)
         && (edit.start == 0 || line[edit.start - 1] == b' ' as u16)
-        && typed.iter().all(|&unit| russian(lower_char(unit)))
+        && (typed.iter().all(|&unit| russian(lower_char(unit)))
+            || (edit.rule_from == typed
+                && edit.rule_to.len() == typed.len()
+                && typed
+                    .iter()
+                    .all(|&unit| unit <= 127 && (unit as u8).is_ascii_alphabetic())
+                && edit.rule_to.iter().all(|&unit| russian(lower_char(unit)))))
         && !edit.to.is_empty()
-        && edit.to.iter().all(|&unit| u8::try_from(unit).is_ok_and(|byte| byte.is_ascii_alphabetic()))
+        && edit
+            .to
+            .iter()
+            .all(|&unit| u8::try_from(unit).is_ok_and(|byte| byte.is_ascii_alphabetic()))
 }
 
 // Some terminals expose the visible screen but no insertion point. In that case,
@@ -49,18 +58,21 @@ impl TerminalEdit {
         }
         if caret != NPOS {
             if let Some(pos) = caret.checked_sub(self.before.len())
-                && matches_at(screen, pos, &self.visible) && self.remember(screen, pos) {
-                    return true;
-                }
+                && matches_at(screen, pos, &self.visible)
+                && self.remember(screen, pos)
+            {
+                return true;
+            }
             // Some terminal accessibility views omit the final typed space and
             // report the caret at the end of the last rendered word.
             if self.before.len() != self.visible.len()
-                && screen.get(caret..).is_some_and(|tail| {
-                    tail.is_empty() || matches!(tail[0], 10 | 13)
-                })
-                && let Some(pos) = caret.checked_sub(self.visible.len()) {
-                    return matches_at(screen, pos, &self.visible) && self.remember(screen, pos);
-                }
+                && screen
+                    .get(caret..)
+                    .is_some_and(|tail| tail.is_empty() || matches!(tail[0], 10 | 13))
+                && let Some(pos) = caret.checked_sub(self.visible.len())
+            {
+                return matches_at(screen, pos, &self.visible) && self.remember(screen, pos);
+            }
             return false;
         }
         let pos = find(screen, &self.visible);
@@ -103,59 +115,8 @@ impl TerminalEdit {
         let wanted = without_trailing_spaces(&wanted);
         let caret_matches = caret == NPOS
             || caret == self.start + input.len()
-            || (self.tail.is_empty()
-                && caret == self.start + row.len()
-                && row.len() < input.len());
+            || (self.tail.is_empty() && caret == self.start + row.len() && row.len() < input.len());
         caret_matches && without_trailing_spaces(row) == wanted && self.matches(screen, wanted)
-    }
-
-    pub fn locate_agent_prompt(&mut self, screen: &[u16], leading: &[u16], caret: usize) -> bool {
-        if self.visible.is_empty() || self.after.is_empty() {
-            return false;
-        }
-        let mut input = NPOS;
-        let mut row_end = 0;
-        // Anchor to the newest visible prompt first. A word like "деплой"
-        // can also appear earlier in the visible transcript.
-        let mut row = 0;
-        while row < screen.len() {
-            let end = screen[row..]
-                .iter()
-                .position(|&c| c == u16::from(b'\r') || c == u16::from(b'\n'))
-                .map_or(screen.len(), |at| row + at);
-            let marker = skip_padding(screen, row, end);
-            if marker < end
-                && screen[marker] == '›' as u16
-                && (marker + 1 == end || TerminalEdit::is_padding(screen[marker + 1]))
-            {
-                input = skip_padding(screen, marker + 1, end);
-                row_end = end;
-            }
-            row = end + 1;
-        }
-        if input == NPOS {
-            return false;
-        }
-        if leading.len() > row_end - input || !matches_at(screen, input, leading) {
-            return false;
-        }
-        let pos = input + leading.len();
-        if self.visible.len() > row_end - pos || !matches_at(screen, pos, &self.visible) {
-            return false;
-        }
-        let visible_end = pos + self.visible.len();
-        if skip_padding(screen, visible_end, row_end) != row_end {
-            return false;
-        }
-        // Some AX snapshots clip the caret to the last rendered character
-        // when they also trim the space that triggered correction.
-        if caret != NPOS
-            && caret != pos + self.before.len()
-            && !(caret == visible_end && visible_end == row_end && self.visible.len() < self.before.len())
-        {
-            return false;
-        }
-        self.remember(screen, pos)
     }
 
     pub fn start(&self) -> usize {
@@ -198,9 +159,7 @@ impl TerminalEdit {
         while end < screen.len() && Self::is_padding(screen[end]) {
             end += 1;
         }
-        end == screen.len()
-            || screen[end] == u16::from(b'\n')
-            || screen[end] == u16::from(b'\r')
+        end == screen.len() || screen[end] == u16::from(b'\n') || screen[end] == u16::from(b'\r')
     }
 
     fn matches(&self, screen: &[u16], wanted: &[u16]) -> bool {
@@ -219,7 +178,10 @@ fn row_end(row: &[u16]) -> usize {
 }
 
 fn without_trailing_spaces(text: &[u16]) -> &[u16] {
-    let end = text.iter().rposition(|&c| !TerminalEdit::is_padding(c)).map_or(0, |at| at + 1);
+    let end = text
+        .iter()
+        .rposition(|&c| !TerminalEdit::is_padding(c))
+        .map_or(0, |at| at + 1);
     &text[..end]
 }
 
@@ -244,12 +206,4 @@ fn find(haystack: &[u16], needle: &[u16]) -> usize {
         offset += 1;
     }
     NPOS
-}
-
-// Skip spaces and non-breaking spaces inside a rendered row.
-fn skip_padding(screen: &[u16], mut offset: usize, end: usize) -> usize {
-    while offset < end && TerminalEdit::is_padding(screen[offset]) {
-        offset += 1;
-    }
-    offset
 }

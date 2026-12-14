@@ -29,7 +29,8 @@ objc2-foundation = { version = "0.3", features = [
   "NSIndexSet", "NSNull", "NSAttributedString", "NSTimer", "NSRange",
   "NSGeometry", "NSLock", "NSPathUtilities", "NSTask", "NSJSONSerialization",
 ] }
-objc2-app-kit = { version = "0.3", features = [
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std", "block2", "NSUserInterfaceItemIdentification",
   "NSApplication", "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusItem",
   "NSStatusBarButton", "NSImage", "NSPanel", "NSWindow", "NSView", "NSControl",
   "NSButton", "NSTextField", "NSTextView", "NSScrollView", "NSTableView",

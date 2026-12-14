@@ -82,11 +82,22 @@ pub fn tokens(line: &[u16], glossary: bool) -> Vec<Token<'_>> {
         }
         let mut start = offset;
         let mut code = inside_code;
+        let mut leading = true;
         while offset < line.len() && line[offset] > SPACE {
-            if line[offset] == u16::from(b'`') {
-                inside_code = !inside_code;
-                code = true;
+            let c = line[offset];
+            if c == u16::from(b'`') {
+                // The backtick key is ё on the Russian layout (`dc``, `x`v`).
+                // It opens code only at the start of a word and only when
+                // the line closes it later.
+                if inside_code {
+                    inside_code = false;
+                    code = true;
+                } else if leading && line[offset + 1..].contains(&c) {
+                    inside_code = true;
+                    code = true;
+                }
             }
+            leading = leading && in_chars(c, "«“(\\\"");
             offset += 1;
         }
         let mut end = offset;

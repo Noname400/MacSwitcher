@@ -1,5 +1,4 @@
-use crate::text::{Text, all, english, lower, lower_char, russian};
-use crate::vocabulary::contains_russian;
+use crate::text::{Text, all, english, lower, russian};
 use std::collections::HashSet;
 
 pub type Dictionary = HashSet<Text>;
@@ -21,26 +20,6 @@ pub struct Word {
     space: bool,
     blocked: bool,
     flipped: bool,
-}
-
-pub fn should_convert(
-    source: &[u16],
-    alternate: &[u16],
-    rule: Rule,
-    original_known: bool,
-    alternate_known: bool,
-) -> bool {
-    match rule {
-        Rule::Convert => true,
-        Rule::Keep => false,
-        Rule::Unknown => {
-            alternate.len() >= 2
-                && !original_known
-                && alternate_known
-                && !contains_russian(source)
-                && alternate[1..].iter().all(|&c| lower_char(c) == c)
-        }
-    }
 }
 
 impl Word {
@@ -99,13 +78,7 @@ impl Word {
     pub fn text(&self, alternate: bool) -> Text {
         self.keys
             .iter()
-            .map(|key| {
-                if alternate {
-                    key.alternate
-                } else {
-                    key.original
-                }
-            })
+            .map(|key| if alternate { key.alternate } else { key.original })
             .collect()
     }
 
@@ -118,21 +91,6 @@ impl Word {
         }
         let target = lower(&self.text(true));
         all(&target, english) || all(&target, russian)
-    }
-
-    pub fn should_correct(&self, rule: Rule, words: &Dictionary) -> bool {
-        if self.space || self.flipped || !self.can_flip() || rule == Rule::Keep {
-            return false;
-        }
-        let source = lower(&self.text(false));
-        let alternate = self.text(true);
-        should_convert(
-            &source,
-            &alternate,
-            rule,
-            words.contains(&source),
-            words.contains(&lower(&alternate)),
-        )
     }
 
     pub fn keys(&self) -> &[Key] {
