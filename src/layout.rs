@@ -466,7 +466,22 @@ pub fn changes<'a>(
                         total += TARGET_NEIGHBOUR;
                     }
                 } else if offset == -1 && !clause_between(at, index) {
-                    total -= DELIBERATE_SWITCH;
+                    // The left word may already have been corrected on Space.
+                    // A following wrong-layout word confirms the preposition,
+                    // unlike a literal key name in «нажми c потом».
+                    let continued = !strict
+                        && words[index].raw == [b'c' as u16]
+                        && neighbour.script == Some(Script::Cyrillic)
+                        && at + 1 == index
+                        && candidates.get(index + 1).is_some_and(|next| {
+                            next.convert && next.script == me.script && next.folded.len() >= 3
+                        })
+                        && !clause_between(index, index + 1);
+                    total += if continued {
+                        TARGET_NEIGHBOUR
+                    } else {
+                        -DELIBERATE_SWITCH
+                    };
                 }
             }
         }

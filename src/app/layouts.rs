@@ -17,6 +17,23 @@ pub struct Layouts {
     last_layout: HashMap<String, String>,
 }
 
+#[cfg(test)]
+#[test]
+fn punctuation_maps_to_letters_in_either_layout_order() {
+    for reverse in [false, true] {
+        let mut keys = Layouts::new();
+        for (code, a, b) in [(43, ',', 'б'), (47, '.', 'ю'), (65, '.', ','), (26, '&', '.')] {
+            let (a, b) = if reverse { (b, a) } else { (a, b) };
+            keys.record_pair(code, 0, a as u16, b as u16);
+        }
+        for (a, b, code) in [(',', 'б', 43), ('.', 'ю', 47)] {
+            assert_eq!(keys.map[&(a as u16)], b as u16);
+            assert_eq!(keys.map[&(b as u16)], a as u16);
+            assert_eq!(keys.physical[&(a as u16)].code, code);
+        }
+    }
+}
+
 impl Default for Layouts {
     fn default() -> Self {
         Self::new()
@@ -172,43 +189,43 @@ impl Layouts {
         self.map.clear();
         self.map_keyboard = keyboard;
         self.physical.clear();
-        let mut reverse = CharMap::new();
         for flags in [0u64, K_CG_EVENT_FLAG_SHIFT] {
             for code in 0..128u16 {
                 let a = self.character_for_key(code, flags, keyboard, false);
                 let b = self.character_for_key(code, flags, keyboard, true);
-                if a != 0 {
-                    self.physical.insert(
-                        a,
-                        Key {
-                            code,
-                            flags,
-                            original: a,
-                            alternate: b,
-                        },
-                    );
-                }
-                if b != 0 {
-                    self.physical.insert(
-                        b,
-                        Key {
-                            code,
-                            flags,
-                            original: b,
-                            alternate: a,
-                        },
-                    );
-                }
-                if a != 0 && b != 0 && a != b {
-                    self.map.entry(a).or_insert(b);
-                    reverse.entry(b).or_insert(a);
-                }
+                self.record_pair(code, flags, a, b);
             }
         }
-        for (from, to) in reverse {
-            self.map.entry(from).or_insert(to);
-        }
         &self.map
+    }
+
+    fn record_pair(&mut self, code: u16, flags: u64, a: u16, b: u16) {
+        // A keypad decimal or shifted symbol can duplicate a letter key's
+        // punctuation. Prefer the letter pairing regardless of active layout.
+        let letter = |c| macswitcher_core::text::russian(c) || macswitcher_core::text::english(c);
+        for (original, alternate) in [(a, b), (b, a)] {
+            if original == 0 {
+                continue;
+            }
+            let key = Key {
+                code,
+                flags,
+                original,
+                alternate,
+            };
+            if alternate == 0 || alternate == original {
+                self.physical.entry(original).or_insert(key);
+                continue;
+            }
+            if self
+                .map
+                .get(&original)
+                .is_none_or(|&old| !letter(old) && letter(alternate))
+            {
+                self.map.insert(original, alternate);
+                self.physical.insert(original, key);
+            }
+        }
     }
 
     pub fn key_for_character(&mut self, c: u16, keyboard: u32) -> Key {

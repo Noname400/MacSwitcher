@@ -322,7 +322,15 @@ fn mixed_kit_sentence_at_live_word_boundaries() {
 
     for (prose, input, expected) in [
         (true, "cjukfcty!", "согласен!"),
+        (
+            true,
+            "xnj,s c nj,jq j,ofnmcz ujkjcjv",
+            "чтобы с тобой общаться голосом",
+        ),
         (true, "gecnm", "пусть"),
+        (true, "текст c nj,jq", "текст с тобой"),
+        (true, "нажми c потом", "нажми c потом"),
+        (true, "git checkout c", "git checkout c"),
         (
             true,
             "сегодня нужно снова инфомраиця",
@@ -912,6 +920,7 @@ fn punctuation_keys_that_are_russian_letters_stay_in_the_word() {
         ("z pyf.", "я знаю"),
         ("z levf.", "я думаю"),
         ("z k.,k.", "я люблю"),
+        ("xnj,s c nj,jq j,ofnmcz ujkjcjv", "чтобы с тобой общаться голосом"),
         ("'nf;", "этаж"),
         ("ghbdtn", "привет"),
         ("ghbdtn rfr ltkf", "привет как дела"),

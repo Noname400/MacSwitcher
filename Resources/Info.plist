@@ -7,7 +7,7 @@
     <key>CFBundleDisplayName</key><string>MacSwitcher</string>
     <key>CFBundleIconFile</key><string>MacSwitcher.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>26</string>
+    <key>CFBundleVersion</key><string>27</string>
     <key>CFBundleDevelopmentRegion</key><string>ru</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
