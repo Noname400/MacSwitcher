@@ -152,6 +152,43 @@ fn read_suffix(mut check: impl FnMut() -> bool, retry: bool) -> bool {
     check()
 }
 
+// Some hosts publish their focused control only after an accessibility client
+// queries the application role. Read it on a missing focus, not on every key.
+fn resolve_focus<T>(
+    pid: i32,
+    mut read: impl FnMut() -> Result<T, i32>,
+    read_role: impl FnOnce() -> bool,
+    manual_request: impl FnOnce(),
+) -> Option<T> {
+    let error = match read() {
+        Ok(element) => return Some(element),
+        Err(error @ (K_AX_ERROR_NO_VALUE | K_AX_ERROR_ATTRIBUTE_UNSUPPORTED)) => error,
+        Err(_) => return None,
+    };
+    thread_local! {
+        static REQUEST: std::cell::Cell<(i32, f64)> = const { std::cell::Cell::new((0, 0.0)) };
+    }
+    REQUEST.with(|request| {
+        let (last, time) = request.get();
+        let now = crate::app::state::monotonic();
+        if last == pid && now - time <= 30.0 {
+            return None;
+        }
+        request.set((pid, now));
+        if error == K_AX_ERROR_NO_VALUE && read_role() {
+            match read() {
+                Ok(element) => return Some(element),
+                Err(K_AX_ERROR_NO_VALUE) => (),
+                Err(_) => return None,
+            }
+        }
+        // Publication can be asynchronous. The next normal capture still
+        // reads focus, even during the cooldown. Never wait inside the tap.
+        manual_request();
+        None
+    })
+}
+
 pub struct ProtectedInput;
 
 impl Focus {
@@ -174,33 +211,29 @@ impl Focus {
             return Ok(None);
         }
         unsafe { AXUIElementSetMessagingTimeout(application, 0.035) };
-        let error;
-        let mut element = {
+        let chromium = matches!(bundle, Some("org.tabby" | "com.google.Chrome"));
+        let read = || {
             let mut value: CFTypeRef = std::ptr::null();
             // SAFETY: valid application element and out pointer.
-            error = unsafe { AXUIElementCopyAttributeValue(application, consts().focus_ui, &mut value) };
+            let error = unsafe { AXUIElementCopyAttributeValue(application, consts().focus_ui, &mut value) };
             if error == K_AX_ERROR_SUCCESS && !value.is_null() {
-                Some(value)
+                Ok(value)
             } else {
-                None
+                Err(error)
             }
         };
-        let window_only = element.is_none();
-        let chromium = matches!(bundle, Some("org.tabby" | "com.google.Chrome"));
-        if window_only && chromium {
-            thread_local! {
-                static REQUEST: std::cell::Cell<(i32, f64)> = const { std::cell::Cell::new((0, 0.0)) };
-            }
-            REQUEST.with(|request| {
-                let (last, time) = request.get();
-                let now = crate::app::state::monotonic();
-                if last != pid || now - time > 30.0 {
-                    request.set((pid, now));
+        let mut element = resolve_focus(
+            pid,
+            read,
+            || attr_string(application, consts().role).is_some(),
+            || {
+                if chromium {
                     super::request_tree(application);
-                    crate::app::state::log(&format!("focus: request tree error={error}"));
+                    crate::app::state::log("focus: requested accessibility tree");
                 }
-            });
-        }
+            },
+        );
+        let window_only = element.is_none();
         if window_only && (is_terminal(bundle) || chromium) {
             element = attr_value(application, consts().focus_window);
         }
@@ -498,9 +531,6 @@ impl Focus {
 // Keep AX reads, selection changes and text submission distinct. A submitted
 // key event is ordered with physical input, but its AX snapshot can still be stale.
 trait TextField {
-    fn delayed_selection(&self) -> bool {
-        false
-    }
     fn selection(&self) -> Option<CFRange>;
     fn select(&self, range: CFRange) -> bool;
     fn matches_text(&self, range: CFRange, expected: &str) -> bool;
@@ -510,10 +540,6 @@ trait TextField {
 }
 
 impl TextField for Focus {
-    fn delayed_selection(&self) -> bool {
-        self.hermes
-    }
-
     fn selection(&self) -> Option<CFRange> {
         attr_range(self.element, consts().selected_range)
     }
@@ -578,7 +604,10 @@ fn replace_field_suffix(
     if old.length != 0 {
         return SuffixEdit::Unchanged;
     }
-    let writable = field.writable();
+    // A host can acknowledge an AX write while leaving the source selected.
+    // Pick a single ordered key event before writing, never retry after a write.
+    let prefer_input = post_input.is_some() && super::actions::fits_unicode_event(replacement);
+    let writable = !prefer_input && field.writable();
     if suffix.is_empty() || replacement.is_empty() || (!writable && post_input.is_none()) {
         return SuffixEdit::Unchanged;
     }
@@ -587,22 +616,16 @@ fn replace_field_suffix(
         return SuffixEdit::Unchanged;
     }
     let source = CFRange::make(old.location - length, length);
-    // Bound both AX round trips and sleep time. Withdrawal must not start
-    // another full Hermes wait when the original selection never appeared.
+    // Some hosts publish selections asynchronously. Only wait while AX still
+    // shows the previous range. Withdrawal shares the same time budget.
     let started = std::time::Instant::now();
     let settled = |previous, restoring: bool| {
         use std::time::Duration;
-        let delayed = field.delayed_selection();
-        let waits: &[u64] = if restoring || !delayed {
-            &[3]
+        let (waits, budget): (&[u64], _) = if restoring {
+            (&[3], Duration::from_millis(56))
         } else {
-            &[2, 4, 7, 10, 13, 16]
+            (&[2, 4, 7, 10, 13, 16], Duration::from_millis(52))
         };
-        let budget = Duration::from_millis(match (delayed, restoring) {
-            (true, true) => 56,
-            (true, false) => 52,
-            _ => 6,
-        });
         let mut range = field.selection();
         for &millis in waits {
             if range != Some(previous) {
@@ -663,11 +686,17 @@ fn replace_field_suffix(
 
     let accepted = field.write_selection(replacement);
     crate::app::state::log(&format!("field: AX write accepted={accepted}"));
+    if !accepted {
+        return restore();
+    }
     let output = CFRange::make(source.location, replacement.encode_utf16().count() as isize);
     if field.matches_text(output, replacement) {
         let end = CFRange::make(output.location + output.length, 0);
         return match field.selection() {
             Some(current) if current == end => SuffixEdit::Written,
+            // The old text already matched this prefix. Do not move the
+            // caret inside it while the write may still be pending.
+            Some(_) if suffix.starts_with(replacement) => SuffixEdit::Accepted,
             Some(current)
                 if (current == source
                     || current == output
@@ -680,7 +709,7 @@ fn replace_field_suffix(
             _ => SuffixEdit::Unconfirmed,
         };
     }
-    if accepted { SuffixEdit::Accepted } else { restore() }
+    SuffixEdit::Accepted
 }
 
 fn terminal_value(reference: AXUIElementRef, caret: usize) -> Option<(Retained<NSString>, usize)> {
@@ -755,6 +784,56 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     #[test]
+    fn lazy_accessibility_exposes_the_focused_field_after_an_application_role_read() {
+        let ready = Cell::new(false);
+        let field = resolve_focus(
+            41,
+            || ready.get().then_some("field").ok_or(K_AX_ERROR_NO_VALUE),
+            || {
+                ready.set(true);
+                true
+            },
+            || panic!("no manual request needed when a role read succeeds"),
+        );
+        assert_eq!(field, Some("field"));
+    }
+
+    #[test]
+    fn delayed_focus_is_read_again_without_repeated_tree_requests() {
+        let requests = Cell::new(0);
+        let reads = Cell::new(0);
+        let capture = || {
+            resolve_focus(
+                43,
+                || {
+                    reads.set(reads.get() + 1);
+                    (reads.get() == 4).then_some("field").ok_or(K_AX_ERROR_NO_VALUE)
+                },
+                || {
+                    requests.set(requests.get() + 1);
+                    true
+                },
+                || (),
+            )
+        };
+        assert_eq!(capture(), None);
+        assert_eq!(reads.get(), 2);
+        assert_eq!(capture(), None);
+        assert_eq!(capture(), Some("field"));
+        assert_eq!(requests.get(), 1);
+    }
+
+    #[test]
+    fn known_focus_and_timeouts_do_not_trigger_extra_ax_calls() {
+        for result in [Ok("field"), Err(K_AX_ERROR_CANNOT_COMPLETE)] {
+            assert_eq!(
+                resolve_focus(44, || result, || panic!("role read"), || panic!("manual request")),
+                result.ok()
+            );
+        }
+    }
+
+    #[test]
     fn lagging_field_gets_one_more_read_before_any_write() {
         let mut reads = 0;
         let delayed = || {
@@ -777,11 +856,12 @@ mod tests {
         value: RefCell<Vec<u16>>,
         caret: Cell<CFRange>,
         selection_reads: Cell<usize>,
+        stale_reads: Cell<usize>,
         published: RefCell<Option<(Vec<u16>, CFRange)>>,
-        stale_once: Cell<Option<CFRange>>,
         publish_after: Cell<Option<std::time::Instant>>,
         restoring: Cell<Option<CFRange>>,
         writable: bool,
+        refuse_write: bool,
     }
 
     impl Editor {
@@ -791,11 +871,12 @@ mod tests {
                 value: RefCell::new(format!("{prefix}хвост").encode_utf16().collect()),
                 caret: Cell::new(CFRange::make(prefix.encode_utf16().count() as isize, 0)),
                 selection_reads: Cell::new(0),
+                stale_reads: Cell::new(0),
                 published: RefCell::new(None),
-                stale_once: Cell::new(None),
                 publish_after: Cell::new(None),
                 restoring: Cell::new(None),
                 writable,
+                refuse_write: false,
             }
         }
 
@@ -829,28 +910,21 @@ mod tests {
     }
 
     impl TextField for Editor {
-        fn delayed_selection(&self) -> bool {
-            self.publish_after.get().is_some()
-        }
-
         fn selection(&self) -> Option<CFRange> {
             self.selection_reads.set(self.selection_reads.get() + 1);
             if let Some(previous) = self.restoring.take() {
                 return Some(previous);
             }
             if self.caret.get().length > 0
-                && self
-                    .publish_after
-                    .get()
-                    .is_some_and(|t| t > std::time::Instant::now())
+                && (self.stale_reads.get() > 0
+                    || self
+                        .publish_after
+                        .get()
+                        .is_some_and(|t| t > std::time::Instant::now()))
             {
+                self.stale_reads.set(self.stale_reads.get().saturating_sub(1));
                 let selected = self.caret.get();
                 return Some(CFRange::make(selected.location + selected.length, 0));
-            }
-            if self.caret.get().length > 0
-                && let Some(old) = self.stale_once.take()
-            {
-                return Some(old);
             }
             Some(
                 self.published
@@ -861,7 +935,7 @@ mod tests {
         }
 
         fn select(&self, range: CFRange) -> bool {
-            if self.delayed_selection() && range.length == 0 {
+            if self.publish_after.get().is_some() && range.length == 0 {
                 self.restoring.set(Some(self.caret.get()));
             }
             self.caret.set(range);
@@ -887,6 +961,9 @@ mod tests {
         }
 
         fn write_selection(&self, text: &str) -> bool {
+            if self.refuse_write {
+                return false;
+            }
             self.accept_with_stale_ax(text);
             true
         }
@@ -938,6 +1015,99 @@ mod tests {
     }
 
     #[test]
+    fn short_edits_use_ordered_input_even_if_ax_claims_to_be_writable() {
+        for (source, replacement) in [
+            (" !", "!"),
+            (" ?!", "?!"),
+            ("ghbdtn!", "привет!"),
+            ("пуш", "push"),
+        ] {
+            let editor = Editor::new(true);
+            let input = format!("текст{source}");
+            *editor.value.borrow_mut() = input.encode_utf16().collect();
+            editor
+                .caret
+                .set(CFRange::make(input.encode_utf16().count() as isize, 0));
+            let result = replace_field_suffix(
+                &editor,
+                source,
+                replacement,
+                Some(&mut |selected| {
+                    assert_eq!(editor.caret.get(), selected);
+                    editor.insert(replacement);
+                    true
+                }),
+            );
+            assert_eq!(result, SuffixEdit::InputPosted, "{source}");
+            assert!(editor.published.borrow().is_none(), "unexpected AX write");
+            editor.insert(" ");
+            assert_eq!(
+                String::from_utf16_lossy(&editor.value.borrow()),
+                format!("текст{replacement} ")
+            );
+        }
+    }
+
+    #[test]
+    fn first_space_survives_punctuation_cleanup_in_a_trimming_editor() {
+        use macswitcher_core::phrase::{
+            InputStyle, apply_changes, combine_changes, inverse_changes, plan_input,
+        };
+
+        for mark in ["!", "?", ".", ",", ":", ";", "…", "!?", "...", "!!!"] {
+            let input = format!("готово {mark}");
+            let line: Vec<_> = input.encode_utf16().collect();
+            let plan = plan_input(
+                &line,
+                Vec::new(),
+                &Default::default(),
+                &Default::default(),
+                InputStyle::Prose {
+                    preceding: &[],
+                    guess: &|_| Vec::new(),
+                    lemma: &|_| None,
+                },
+                true,
+            );
+            let edits = combine_changes(plan.layout, &plan.terms);
+            let changed = apply_changes(&line, &edits);
+            assert_eq!(String::from_utf16_lossy(&changed), format!("готово{mark}"));
+            let start = edits[0].start;
+            let before = String::from_utf16(&line[start..]).unwrap();
+            let after = String::from_utf16(&changed[start..]).unwrap();
+            let (payload, consumed) = crate::app::actions::field_payload(after, true, false);
+            let editor = Editor::new(false);
+            *editor.value.borrow_mut() = format!("🙂 {input}хвост").encode_utf16().collect();
+            let old = CFRange::make(format!("🙂 {input}").encode_utf16().count() as isize, 0);
+            editor.caret.set(old);
+            let result = replace_field_suffix(
+                &editor,
+                &before,
+                &payload,
+                Some(&mut |_| {
+                    // A rich editor may strip trailing whitespace from a replacement.
+                    editor.insert(payload.trim_end());
+                    true
+                }),
+            );
+            assert_eq!(result, SuffixEdit::InputPosted);
+            if !consumed {
+                editor.insert(" ");
+            }
+            assert_eq!(editor.caret.get(), old, "{input}");
+            editor.insert("я");
+            assert_eq!(
+                String::from_utf16_lossy(&editor.value.borrow()),
+                format!("🙂 готово{mark} яхвост")
+            );
+            let mut committed = changed;
+            committed.push(b' ' as u16);
+            let undone = apply_changes(&committed, &inverse_changes(&edits));
+            assert_eq!(String::from_utf16_lossy(&undone), format!("{input} "));
+        }
+    }
+
+    #[test]
     fn delayed_composer_keeps_space_after_punctuation() {
         let editor = Editor::new(false);
         *editor.value.borrow_mut() = "cjukfcty!".encode_utf16().collect();
@@ -945,8 +1115,7 @@ mod tests {
         editor.publish_after.set(Some(
             std::time::Instant::now() + std::time::Duration::from_millis(34),
         ));
-        let (payload, consumed) =
-            crate::app::actions::field_payload("согласен!".into(), true, Some("com.nousresearch.hermes"));
+        let (payload, consumed) = crate::app::actions::field_payload("согласен!".into(), true, false);
         let result = replace_field_suffix(
             &editor,
             "cjukfcty!",
@@ -967,14 +1136,80 @@ mod tests {
     }
 
     #[test]
+    fn a_field_can_publish_its_selection_late_without_a_host_hint() {
+        let editor = Editor::new(true);
+        editor.stale_reads.set(2);
+        let mut posts = 0;
+        let result = replace_field_suffix(
+            &editor,
+            "пуш",
+            "push",
+            Some(&mut |range| {
+                assert_eq!(editor.selection(), Some(range));
+                posts += 1;
+                editor.insert("push");
+                true
+            }),
+        );
+        assert_eq!(result, SuffixEdit::InputPosted);
+        assert_eq!(posts, 1);
+        editor.insert(" ");
+        editor.type_ahead();
+    }
+
+    #[test]
     fn delayed_selection_is_verified_before_writing_once() {
         let editor = Editor::new(true);
-        editor.stale_once.set(editor.selection());
+        editor.stale_reads.set(1);
         assert_eq!(
             replace_field_suffix(&editor, "пуш", "push ", None),
             SuffixEdit::Accepted
         );
         editor.type_ahead();
+    }
+
+    #[test]
+    fn automatic_paste_does_not_overwrite_a_rejected_selection_with_space() {
+        let (payload, consumed) = crate::app::actions::field_payload("два слова".into(), true, false);
+        for accepted in [false, true] {
+            let editor = Editor::new(false);
+            let result = replace_field_suffix(
+                &editor,
+                "пуш",
+                &payload,
+                Some(&mut |_| {
+                    if accepted {
+                        editor.insert(&payload);
+                    }
+                    true // Cmd-V was posted, not necessarily honored.
+                }),
+            );
+            assert_eq!(result, SuffixEdit::InputPosted);
+            if !consumed {
+                editor.insert(" ");
+            }
+            let expected = if accepted { "два слова " } else { "пуш" };
+            assert_eq!(
+                String::from_utf16_lossy(&editor.value.borrow()),
+                format!("🙂 проверка системы на {expected}хвост")
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_ax_write_includes_one_space_when_readback_lags() {
+        for after in ["два слова", "abcdefghijklmnopqrstu"] {
+            let editor = Editor::new(true);
+            let (payload, consumed) = crate::app::actions::field_payload(after.into(), true, false);
+            let result = replace_field_suffix(&editor, "пуш", &payload, Some(&mut |_| panic!("retry")));
+            assert_eq!(result, SuffixEdit::Accepted);
+            editor.insert("я");
+            assert_eq!(
+                String::from_utf16_lossy(&editor.value.borrow()),
+                format!("🙂 проверка системы на {after} яхвост")
+            );
+            assert!(consumed);
+        }
     }
 
     #[test]
@@ -999,6 +1234,36 @@ mod tests {
             }
             editor.type_ahead();
         }
+    }
+
+    #[test]
+    fn refused_ax_shortening_does_not_confirm_a_prefix() {
+        let mut editor = Editor::new(true);
+        editor.refuse_write = true;
+        let source = "тест примеры";
+        editor.insert(&format!(" {source}"));
+        let old = editor.caret.get();
+        let result = replace_field_suffix(&editor, source, "тест пример", Some(&mut |_| panic!("retry")));
+        assert_eq!(result, SuffixEdit::Unchanged);
+        assert_eq!(editor.caret.get(), old);
+        editor.insert(" ");
+        assert_eq!(
+            String::from_utf16_lossy(&editor.value.borrow()),
+            "🙂 проверка системы на пуш тест примеры хвост"
+        );
+    }
+
+    #[test]
+    fn accepted_ax_shortening_does_not_confirm_a_stale_prefix() {
+        let editor = Editor::new(true);
+        editor.insert(" тест пример ещё");
+        let result = replace_field_suffix(&editor, "тест пример ещё", "тест пример ", None);
+        assert_eq!(result, SuffixEdit::Accepted);
+        editor.insert("я");
+        assert_eq!(
+            String::from_utf16_lossy(&editor.value.borrow()),
+            "🙂 проверка системы на пуш тест пример яхвост"
+        );
     }
 
     #[test]

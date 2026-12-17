@@ -1,5 +1,6 @@
 use crate::text::{
-    Edit, SPACE, Text, Token, all, english, equals, in_chars, lower, lower_char, russian, tokens, upper_char,
+    CLAUSE_MARKS, Edit, SPACE, Text, Token, all, english, equals, in_chars, lower, lower_char, russian,
+    space_between, tokens, upper_char,
 };
 
 pub fn glossary<'a>(
@@ -116,7 +117,7 @@ pub fn punctuation(line: &[u16]) -> Vec<Edit<'_>> {
         if mark == u16::from(b'`') {
             code = !code;
         }
-        if code || !in_chars(mark, ",.!?:;") {
+        if code || !in_chars(mark, CLAUSE_MARKS) {
             continue;
         }
         let left = line[..index]
@@ -173,11 +174,6 @@ pub fn punctuation(line: &[u16]) -> Vec<Edit<'_>> {
     }
     edits.sort_by_key(|edit| edit.start);
     edits
-}
-
-fn space_between(line: &[u16], left: &Token<'_>, right: &Token<'_>) -> bool {
-    let gap = &line[left.end()..right.start];
-    !gap.is_empty() && gap.iter().all(|&c| c == SPACE)
 }
 
 fn short_predicate(word: &[u16]) -> bool {

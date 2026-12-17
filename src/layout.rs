@@ -1,5 +1,6 @@
 use crate::text::{
-    Edit, SPACE, Text, Token, all, english, equals, in_chars, joined, lower, russian, tokens, upper_char,
+    CLAUSE_MARKS, Edit, SPACE, Text, Token, all, english, equals, in_chars, joined, lower, russian,
+    space_between, tokens, upper_char,
 };
 use crate::vocabulary::{contains_russian, rank};
 
@@ -95,6 +96,15 @@ fn script(folded: &[u16]) -> Option<Script> {
     }
 }
 
+// Compare the two readings of the physical key, not the key name. A
+// visually identical letter carries no evidence of a layout error by itself.
+fn lookalike(original: u16, alternate: u16) -> bool {
+    "aceopxy"
+        .encode_utf16()
+        .zip("асеорху".encode_utf16())
+        .any(|(en, ru)| (original, alternate) == (en, ru) || (original, alternate) == (ru, en))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum State {
     /// Punctuation, numbers, mixed tokens: neither evidence nor a barrier.
@@ -143,11 +153,10 @@ impl Candidate {
 }
 
 const ABBREVIATIONS: &[&str] = &["ai", "ci", "io", "ip", "ml", "pr", "qa", "ui", "ux"];
-const CLAUSE_MARKS: &str = ",;:.!?…";
 
 /// Punctuation that `tokens` trims from the edges of a word. On the other
 /// layout several of these keys are letters (`.` is ю, `,` is б, `;` is ж).
-const EDGE_MARKS: &str = "«“(\\\"»”)!?,;:.'";
+const EDGE_MARKS: &str = "«“(\\\"»”)'";
 
 /// A word typed on the wrong layout keeps the edge keys that are letters
 /// there: `ltkf.` is «делаю», not «дела.». Take the widest reading that is a
@@ -317,7 +326,7 @@ pub fn changes<'a>(
         if candidate.original_weight == 0.0 && all(&token.folded, russian) {
             // Typed ю б ж э decode to sentence punctuation after an English
             // word: `руддщю` is `hello.`.
-            let marks = |c: &u16| in_chars(*c, EDGE_MARKS);
+            let marks = |c: &u16| in_chars(*c, EDGE_MARKS) || in_chars(*c, CLAUSE_MARKS);
             let lead = folded.iter().take_while(|c| marks(c)).count();
             let trail = folded[lead..].iter().rev().take_while(|c| marks(c)).count();
             if lead + trail > 0 && lead + trail < folded.len() {
@@ -344,7 +353,7 @@ pub fn changes<'a>(
             // An exact rule may span the previous word.
             let previous = &words[index - 1];
             let before = &candidates[index - 1];
-            if line[previous.end()..token.start].iter().all(|&c| c == SPACE) {
+            if space_between(line, previous, token) {
                 let context = if before.state == State::Open && before.alternate_weight > 0.0 {
                     &before.folded
                 } else {
@@ -394,8 +403,7 @@ pub fn changes<'a>(
             }
             let glued = line.get(token.end()).is_some_and(|&c| c > SPACE)
                 || (token.start > 0 && line[token.start - 1] > SPACE);
-            let lookalike = in_chars(token.folded[0], "cс");
-            if glued || lookalike {
+            if glued || lookalike(token.folded[0], folded[0]) {
                 candidate.solo -= NOT_A_WORD;
             }
         }
@@ -466,17 +474,22 @@ pub fn changes<'a>(
                         total += TARGET_NEIGHBOUR;
                     }
                 } else if offset == -1 && !clause_between(at, index) {
-                    // The left word may already have been corrected on Space.
-                    // A following wrong-layout word confirms the preposition,
-                    // unlike a literal key name in «нажми c потом».
+                    // A short token can bridge a word already corrected on Space
+                    // and the next wrong-layout word. Require a clear lexical
+                    // lead and uninterrupted prose on both sides.
                     let continued = !strict
-                        && words[index].raw == [b'c' as u16]
-                        && neighbour.script == Some(Script::Cyrillic)
-                        && at + 1 == index
+                        && me.alternate_weight - me.original_weight >= CLEAR_LEAD
+                        && words[index].raw == words[index].folded
+                        && neighbour.script == script(&me.folded)
+                        && !words[at].raw.is_empty()
+                        && space_between(line, &words[at], &words[index])
                         && candidates.get(index + 1).is_some_and(|next| {
-                            next.convert && next.script == me.script && next.folded.len() >= 3
-                        })
-                        && !clause_between(index, index + 1);
+                            next.convert
+                                && next.script == me.script
+                                && next.folded.len() >= 3
+                                && script(&next.folded) == neighbour.script
+                                && space_between(line, &words[index], &words[index + 1])
+                        });
                     total += if continued {
                         TARGET_NEIGHBOUR
                     } else {

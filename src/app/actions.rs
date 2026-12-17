@@ -11,6 +11,7 @@ use macswitcher_core::phrase::{
     layout_character, plan_input, spelling_suggestion,
 };
 use macswitcher_core::terminal::{TerminalEdit, can_retype_glossary_word};
+use macswitcher_core::text::CLAUSE_MARKS;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -104,11 +105,11 @@ fn still_matches(original: &Focus, bundle: Option<&str>, suffix: &str, automatic
         && frontmost_pid() == pid
 }
 
-// Hermes can drop trailing whitespace from a composed Unicode event.
-// Post the replacement at the tap, then pass the actual Space through.
-// Manual corrections and undo already carry their own exact suffix.
-pub(super) fn field_payload(mut after: String, automatic: bool, bundle: Option<&str>) -> (String, bool) {
-    let consume_space = automatic && bundle != Some("com.nousresearch.hermes");
+// Only an ordered Unicode event can safely precede the physical Space.
+// AX and paste can leave the source selected, so carry the delimiter with
+// the edit. Manual edits and undo already carry their exact suffix.
+pub(super) fn field_payload(mut after: String, automatic: bool, terminal: bool) -> (String, bool) {
+    let consume_space = automatic && (terminal || !fits_unicode_event(&after));
     if consume_space {
         after.push(' ');
     }
@@ -162,24 +163,24 @@ fn post_from_tap(proxy: CGEventTapProxy, pid: i32, events: &[CGEventRef]) {
     }
 }
 
-// A short word fits into one macOS Unicode key-down. Longer strings and
-// structured text use the app's normal paste command.
-fn short_word_events(value: &str, keyboard: u32) -> Option<Vec<CGEventRef>> {
-    let word = value.strip_suffix(' ').unwrap_or(value);
-    // Keep punctuation and the delimiter in the same edit. Pasting a
-    // punctuated word through a rich editor may normalize its whitespace.
-    let word = word.trim_end_matches(['!', '?', '.', ',', ':', ';', '…']);
-    if word.is_empty()
-        || !word
+// A spacing correction can replace just the marks, with no word at all.
+// Keep these small edits in the key stream, ahead of the physical Space.
+pub(super) fn fits_unicode_event(value: &str) -> bool {
+    let token = value.strip_suffix(' ').unwrap_or(value);
+    let word = token.trim_end_matches(|c: char| CLAUSE_MARKS.contains(c));
+    !token.is_empty()
+        && (!word.is_empty() || token == value)
+        && value.encode_utf16().count() <= 20
+        && word
             .chars()
             .all(|c| c.is_ascii_alphabetic() || matches!(c, 'А'..='я' | 'ё' | 'Ё'))
-    {
+}
+
+fn short_text_events(value: &str, keyboard: u32) -> Option<Vec<CGEventRef>> {
+    if !fits_unicode_event(value) {
         return None;
     }
     let text: Text = value.encode_utf16().collect();
-    if text.len() > 20 {
-        return None;
-    }
     let mut keys = Vec::new();
     if !add_key_pair(&mut keys, KVK_SPACE, 0, 0, keyboard) {
         release_events(keys);
@@ -188,6 +189,27 @@ fn short_word_events(value: &str, keyboard: u32) -> Option<Vec<CGEventRef>> {
     // Only the down event carries text. The up event releases the carrier key.
     unsafe { CGEventKeyboardSetUnicodeString(keys[0], text.len(), text.as_ptr()) };
     Some(keys)
+}
+
+fn field_input(
+    text: &str,
+    keyboard: u32,
+    direct: Option<Vec<CGEventRef>>,
+    stage_clipboard: impl FnOnce(&str) -> bool,
+) -> Option<(Vec<CGEventRef>, bool)> {
+    if let Some(keys) = direct {
+        return Some((keys, false));
+    }
+    // A failed Unicode event cannot become a paste: its payload omits Space.
+    if fits_unicode_event(text) {
+        return None;
+    }
+    let mut keys = Vec::new();
+    if !add_key_pair(&mut keys, KVK_ANSI_V, K_CG_EVENT_FLAG_COMMAND, 0, keyboard) || !stage_clipboard(text) {
+        release_events(keys);
+        return None;
+    }
+    Some((keys, true))
 }
 
 pub fn release_events(events: Vec<CGEventRef>) {
@@ -372,23 +394,14 @@ impl App {
                 return false;
             }
             let direct = if focus.exposes_text() {
-                short_word_events(after, self.keyboard)
+                short_text_events(after, self.keyboard)
             } else {
                 None
             };
-            let clipboard = direct.is_none();
-            let keys = match direct {
-                Some(keys) => keys,
-                None => {
-                    let mut keys = Vec::new();
-                    if !add_key_pair(&mut keys, KVK_ANSI_V, K_CG_EVENT_FLAG_COMMAND, 0, self.keyboard)
-                        || !self.stage_clipboard(after)
-                    {
-                        release_events(keys);
-                        return false;
-                    }
-                    keys
-                }
+            let Some((keys, clipboard)) =
+                field_input(after, self.keyboard, direct, |text| self.stage_clipboard(text))
+            else {
+                return false;
             };
             // Snapshotting the clipboard can call another application. Recheck
             // the field and the exact selection immediately before delivery.
@@ -831,10 +844,9 @@ impl App {
         let verified = now
             .as_ref()
             .is_some_and(|focus| focus.can_replace(&check, automatic));
-        let include_space = automatic;
         // Only the complete last word captured here, with the same target at
         // word start, delimiter and dispatch. Never retype a phrase blindly.
-        let retype_word = include_space
+        let retype_word = automatic
             && !undo
             && !self.word.trailing_space()
             && !self.word.flipped()
@@ -847,7 +859,7 @@ impl App {
         if !verified && !terminal {
             return (false, reserved);
         }
-        let (inserted, consume_space) = field_payload(after, automatic, bundle.as_deref());
+        let (inserted, consume_space) = field_payload(after, automatic, terminal);
         let field = if verified && !retype_word {
             let focus = now.as_ref().expect("verified focus");
             if terminal && has_literal {
@@ -870,8 +882,7 @@ impl App {
             }
         }
         if field == SuffixEdit::Accepted {
-            // The text is replaced; only the readback lags. Follow it with
-            // the layout so the next word is typed in the corrected language.
+            // The host may still be publishing the write. Do not retry it.
             let first = layout_character(&edits);
             self.reset();
             if let Some(first) = first
@@ -894,9 +905,8 @@ impl App {
         // As with a physical retype, track the expected text for queued input.
         // Subsequent field edits (including undo) verify their source again.
         let direct = matches!(field, SuffixEdit::Written | SuffixEdit::InputPosted);
-        if direct && consume_space {
-            self.swallow_key_up = KVK_SPACE as i32;
-        }
+        // A key-by-key retype outside the terminal still uses physical Space.
+        let include_space = consume_space && (direct || terminal);
         let mut bounds = self.boundaries;
         bounds.truncate(line.len());
         let completion = AppliedEdit {
@@ -904,7 +914,7 @@ impl App {
             boundaries: bounds.after_edits(&edits, undo),
             changes: edits.clone(),
             undo,
-            delimiter: include_space,
+            delimiter: automatic,
         };
         if !direct {
             let russian = |c: u16| (0x410..=0x44f).contains(&c) || c == 0x451;
@@ -1005,10 +1015,10 @@ impl App {
                     }
                 }
                 release_events(events);
-                if include_space {
-                    self.swallow_key_up = KVK_SPACE as i32;
-                }
             }
+        }
+        if include_space {
+            self.swallow_key_up = KVK_SPACE as i32;
         }
         self.commit_edit(completion);
         self.focus = now;
@@ -1330,18 +1340,38 @@ mod tests {
     }
 
     #[test]
-    fn composer_keeps_physical_space_out_of_the_replacement() {
-        let host = Some("com.nousresearch.hermes");
-        for word in ["согласен", "согласен!", "пусть", "два слова"] {
-            let (payload, consumed) = field_payload(word.into(), true, host);
-            assert_eq!(payload, word);
-            assert!(!consumed);
-            assert_eq!(field_payload(word.into(), true, None), (format!("{word} "), true));
+    fn automatic_field_payload_follows_delivery() {
+        for word in ["согласен", "согласен!", "!?", "abcdefghijklmnopqrst"] {
+            assert_eq!(field_payload(word.into(), true, false), (word.into(), false));
+            assert_eq!(field_payload(word.into(), true, true), (format!("{word} "), true));
         }
-        assert_eq!(
-            field_payload("cjukfcty ".into(), false, host),
-            ("cjukfcty ".into(), false)
-        );
+        for terminal in [true, false] {
+            for text in ["два слова", "abcdefghijklmnopqrstu"] {
+                assert_eq!(
+                    field_payload(text.into(), true, terminal),
+                    (format!("{text} "), true)
+                );
+                assert_eq!(field_payload(text.into(), false, terminal), (text.into(), false));
+            }
+            assert_eq!(
+                field_payload("слово! ".into(), false, terminal),
+                ("слово! ".into(), false)
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_unicode_event_failure_never_stages_a_bare_paste() {
+        for text in ["?!", "привет", "два слова"] {
+            let (payload, consumed) = field_payload(text.into(), true, false);
+            let mut staged = None;
+            let input = field_input(&payload, 0, None, |value| {
+                staged = Some(value.to_owned());
+                false
+            });
+            assert!(input.is_none());
+            assert_eq!(staged, consumed.then(|| format!("{text} ")));
+        }
     }
 
     #[test]
@@ -1377,8 +1407,18 @@ mod tests {
     }
 
     #[test]
-    fn short_word_and_space_share_one_unicode_key_down() {
+    fn short_replacements_use_one_unicode_key_down_without_paste() {
         for word in [
+            "!",
+            "?",
+            ".",
+            ",",
+            ":",
+            ";",
+            "…",
+            "...",
+            "?!",
+            "!!!",
             "push ",
             "привет ",
             "Push",
@@ -1387,7 +1427,7 @@ mod tests {
             "согласен! ",
             "пусть ",
         ] {
-            let events = short_word_events(word, 0).expect("short word");
+            let events = short_text_events(word, 0).unwrap_or_else(|| panic!("unexpected paste: {word:?}"));
             assert_eq!(events.len(), 2);
             unsafe {
                 assert_eq!(CGEventGetType(events[0]), K_CG_EVENT_KEY_DOWN);
@@ -1415,7 +1455,7 @@ mod tests {
             "abcdefghijklmnopqrst ",
             "push\n",
         ] {
-            assert!(short_word_events(word, 0).is_none());
+            assert!(short_text_events(word, 0).is_none());
         }
     }
 }

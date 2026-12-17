@@ -3,6 +3,7 @@
 
 pub type Text = Vec<u16>;
 pub const SPACE: u16 = b' ' as u16;
+pub const CLAUSE_MARKS: &str = ",;:.!?…";
 pub const NPOS: usize = usize::MAX;
 
 pub fn lower_char(c: u16) -> u16 {
@@ -69,6 +70,11 @@ impl Token<'_> {
     }
 }
 
+pub(crate) fn space_between(line: &[u16], left: &Token<'_>, right: &Token<'_>) -> bool {
+    let gap = &line[left.end()..right.start];
+    !gap.is_empty() && gap.iter().all(|&c| c == SPACE)
+}
+
 // Only natural-language tokens participate. Keep inline code, flags, paths,
 // identifiers and quoted shell fragments out of spelling and layout rules.
 pub fn tokens(line: &[u16], glossary: bool) -> Vec<Token<'_>> {
@@ -104,7 +110,8 @@ pub fn tokens(line: &[u16], glossary: bool) -> Vec<Token<'_>> {
         while start < end && in_chars(line[start], "«“(\\\"") {
             start += 1;
         }
-        while end > start && in_chars(line[end - 1], "»”)\\\"!?,;:.") {
+        while end > start && (in_chars(line[end - 1], "»”)\\\"") || in_chars(line[end - 1], CLAUSE_MARKS))
+        {
             end -= 1;
         }
         let word = &line[start..end];

@@ -322,6 +322,11 @@ fn mixed_kit_sentence_at_live_word_boundaries() {
 
     for (prose, input, expected) in [
         (true, "cjukfcty!", "согласен!"),
+        (true, "готово! теперь", "готово! теперь"),
+        (true, "готово ! теперь", "готово! теперь"),
+        (true, "готово ?! теперь", "готово?! теперь"),
+        (true, "ghbdtn… vbh", "привет… мир"),
+        (false, "готово ! теперь", "готово ! теперь"),
         (
             true,
             "xnj,s c nj,jq j,ofnmcz ujkjcjv",
@@ -329,6 +334,13 @@ fn mixed_kit_sentence_at_live_word_boundaries() {
         ),
         (true, "gecnm", "пусть"),
         (true, "текст c nj,jq", "текст с тобой"),
+        (true, "выбрал ne cnjhjye", "выбрал ту сторону"),
+        (true, "я выбрал ne ahfpe", "я выбрал ту фразу"),
+        (true, "нажми x gjnjv", "нажми x потом"),
+        (true, "нажми C gjnjv", "нажми C потом"),
+        (true, "нажми (c) gjnjv", "нажми (c) потом"),
+        (true, "нажми c! gjnjv", "нажми c! потом"),
+        (true, "нажми `c` gjnjv", "нажми `c` потом"),
         (true, "нажми c потом", "нажми c потом"),
         (true, "git checkout c", "git checkout c"),
         (

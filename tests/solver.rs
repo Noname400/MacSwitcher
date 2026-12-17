@@ -223,6 +223,24 @@ fn a_single_letter_follows_the_weights_and_the_app() {
 }
 
 #[test]
+fn short_reading_requires_matching_context_not_a_specific_key() {
+    let mut solver = Solver::new();
+    for (typed, expected) in [
+        ("текст c nj,jq", "текст с тобой"),
+        ("выбрал ne cnjhjye", "выбрал ту сторону"),
+    ] {
+        assert_eq!(solver.solve(typed, false), expected);
+    }
+    assert_eq!(solver.solve("выбрал ne cnjhjye", true), "выбрал ne сторону");
+    solver.kept_everywhere(&["выбрал ne", "нажми c потом", "git checkout c", "press c"]);
+
+    // A different keyboard can put a visibly different letter on the same key.
+    solver.map.insert('c' as u16, 'я' as u16);
+    assert_eq!(solver.solve("c", false), "я");
+    assert_eq!(solver.solve("c", true), "c");
+}
+
+#[test]
 fn audit_is_recognized_without_neighbours() {
     let solver = Solver::new();
     for strict in [false, true] {
